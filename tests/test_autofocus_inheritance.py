@@ -113,6 +113,14 @@ class _FocusBase:
         self.image_z.append(self.current_z)
         return np.zeros((4, 4), dtype=float)
 
+    def try_snap_image(self):
+        # The pinned engine reads a previously snapped image in a separate call.
+        self._snapped_image = self.try_snap_and_get_image()
+
+    def try_get_image(self):
+        self._last_operation_reloaded = False
+        return self._snapped_image
+
 
 def _record_aim_update(self, pos, event, image, use_same_img=False):
     self.aim_updates.append((event.index.get("t", 0), pos, self.current_z))
