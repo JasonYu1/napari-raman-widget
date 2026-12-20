@@ -1,7 +1,7 @@
 """Check the colors read by napari's points visual without opening a viewer."""
 
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock, patch
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,9 +17,17 @@ class TrenchPointColorTests(TestCase):
             face_color=["red", "green", "blue"],
         )
         self.colors = TrenchPointColors()
-        # Inspect all three rows regardless of the current displayed slice.
-        self.layer._indices_view = np.arange(3)
         self.original = self.layer.face_color.copy()
+
+    def view_colors(self, indices=None):
+        if indices is None:
+            indices = np.arange(len(self.layer.data))
+        # Use the requested slice only while reading the colors.
+        with patch.object(
+            RamanCellPoints, "_indices_view",
+            new=PropertyMock(return_value=np.asarray(indices)), create=True,
+        ):
+            return self.layer._view_face_color
 
     def test_only_uncertain_cell_is_yellow_and_recovery_preserves_native_style(self):
         redraw = Mock()
@@ -27,28 +35,27 @@ class TrenchPointColorTests(TestCase):
         self.colors.update(self.layer, 0, 0, {(10, 20)})
         expected = self.original.copy()
         expected[1] = [1, 1, 0, 1]
-        np.testing.assert_array_equal(self.layer._view_face_color, expected)
+        np.testing.assert_array_equal(self.view_colors(), expected)
         np.testing.assert_array_equal(self.layer.face_color, self.original)
         self.assertTrue(redraw.called)
 
         self.colors.update(self.layer, 0, 0, {(10, 20), (30, 40)})
-        np.testing.assert_array_equal(self.layer._view_face_color, self.original)
+        np.testing.assert_array_equal(self.view_colors(), self.original)
         self.colors.update(self.layer, 0, 1, set())
-        self.assertEqual(self.layer._view_face_color[2].tolist(), [1, 1, 0, 1])
+        self.assertEqual(self.view_colors()[2].tolist(), [1, 1, 0, 1])
         self.colors.restore()
-        np.testing.assert_array_equal(self.layer._view_face_color, self.original)
+        np.testing.assert_array_equal(self.view_colors(), self.original)
 
     def test_manual_move_duplicates_and_deletion(self):
         self.colors.update(self.layer, 0, 0, {(10, 20), (30, 40)})
         self.layer.data[0, -2:] = [35, 42]
-        self.assertEqual(self.layer._view_face_color[0].tolist(), [1, 1, 0, 1])
+        self.assertEqual(self.view_colors()[0].tolist(), [1, 1, 0, 1])
         self.layer.data[0, -2:] = [30, 40]
         expected = np.repeat([[1, 1, 0, 1]], 2, axis=0)
-        np.testing.assert_array_equal(self.layer._view_face_color[:2], expected)
+        np.testing.assert_array_equal(self.view_colors()[:2], expected)
         self.layer.selected_data = {0}
         self.layer.remove_selected()
-        self.layer._indices_view = np.arange(2)
-        np.testing.assert_array_equal(self.layer._view_face_color, self.original[1:])
+        np.testing.assert_array_equal(self.view_colors(), self.original[1:])
 
     def test_mapped_colors_remain_live_during_warning(self):
         layer = RamanCellPoints(
@@ -68,14 +75,12 @@ class TrenchPointColorTests(TestCase):
         self.layer.selected_data = {0}
         self.layer.remove_selected()
         self.layer.add([0, 10, 20])
-        self.layer._indices_view = np.array([2, 0])
-        self.assertEqual(self.layer._view_face_color[0].tolist(), [1, 1, 0, 1])
-        np.testing.assert_array_equal(self.layer._view_face_color[1], self.layer.face_color[0])
-        self.layer._indices_view = np.array([1])
-        np.testing.assert_array_equal(self.layer._view_face_color[0], self.layer.face_color[1])
+        colors = self.view_colors([2, 0])
+        self.assertEqual(colors[0].tolist(), [1, 1, 0, 1])
+        np.testing.assert_array_equal(colors[1], self.layer.face_color[0])
+        np.testing.assert_array_equal(self.view_colors([1])[0], self.layer.face_color[1])
         self.colors.update(self.layer, 0, 0, {(10, 20), (30, 40)})
-        self.layer._indices_view = np.array([2])
-        np.testing.assert_array_equal(self.layer._view_face_color[0], self.layer.face_color[2])
+        np.testing.assert_array_equal(self.view_colors([2])[0], self.layer.face_color[2])
 
     def test_inflight_replacement_and_postmerge_edit_preserve_the_live_row(self):
         from napari_raman_widget.live_cell_tracking import (
@@ -105,7 +110,6 @@ class TrenchPointColorTests(TestCase):
         self.layer.remove_selected()
         self.layer.add([0, 31, 41])
         self.colors.update(self.layer, 0, 0, verified[id(source)])
-        self.layer._indices_view = np.array([1, 2])
-        np.testing.assert_array_equal(self.layer._view_face_color, [[1, 1, 0, 1]]*2)
+        np.testing.assert_array_equal(self.view_colors([1, 2]), [[1, 1, 0, 1]]*2)
         planned = _split_cell_sources([source], SimpleNamespace(index={"p":0}), verified_points=verified)
         self.assertEqual([anchor.tracking_status for anchor in planned], ["pending", "pending"])

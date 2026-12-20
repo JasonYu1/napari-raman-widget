@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 
@@ -1120,9 +1120,13 @@ class TrenchRamanVerificationTests(unittest.TestCase):
         self.assertEqual(tokens[0], original[1])
         self.assertNotIn(tokens[1], original)
         np.testing.assert_array_equal(layer.data[:, -2:], [[30, 40], [10, 20]])
-        layer._indices_view = np.array([1, 0])
-        np.testing.assert_array_equal(layer._view_face_color[0], [1, 1, 0, 1])
-        np.testing.assert_array_equal(layer._view_face_color[1], layer.face_color[0])
+        with patch.object(
+            RamanCellPoints, "_indices_view",
+            new=PropertyMock(return_value=np.array([1, 0])), create=True,
+        ):
+            colors = layer._view_face_color
+        np.testing.assert_array_equal(colors[0], [1, 1, 0, 1])
+        np.testing.assert_array_equal(colors[1], layer.face_color[0])
         engine.record_raman(event)
         self.assertEqual(engine.designations, ["cells", "cells_uncertain"])
 
@@ -1154,7 +1158,6 @@ class TrenchRamanVerificationTests(unittest.TestCase):
         engine.update_aim(0, event, labels)
         np.testing.assert_array_equal(a.data[:, -2:], [[15,15], [30,30]])
         np.testing.assert_array_equal(b.data[:, -2:], [[46,45]])
-        a._indices_view = np.arange(2)
         np.testing.assert_array_equal(a._view_face_color, [[1,1,0,1]] * 2)
         np.testing.assert_allclose(engine.record_raman(event), [[.15,.15], [.30,.30]])
         self.assertEqual(engine.designations, ["cells_uncertain", "cells_uncertain"])
