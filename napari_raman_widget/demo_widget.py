@@ -44,8 +44,15 @@ from .field_help import apply_tooltips
 from .figure_panel import FigurePanel
 from .log_window import LogWindow, _StdoutRedirector
 from .acquisition_jobs import AcquisitionJobs
+from .trench_fov_workflow import (
+    add_trench_fov_controls, add_trench_selection_filter_controls,
+    start_trench_fov_selection,
+)
 from .scan_workflows import start_calibration, start_reference, start_grid_scan
-from .live_cell_tracking import make_live_cell_engine_type
+from .live_cell_tracking import (
+    DEFAULT_LASER_AUTOFOCUS_EXPOSURE_MS, DEFAULT_MAX_AUTOFOCUS_Z_SHIFT_UM,
+    DEFAULT_MAX_TRACKING_MOVEMENT_PX, make_live_cell_engine_type,
+)
 from .live_spectra import LiveSpectrumWorker
 from .plot_windows import (
     DatasetViewerWindow,
@@ -54,6 +61,10 @@ from .plot_windows import (
 )
 from .position_specs import resolve_position_specs
 from .mda_preflight import confirm_raman_mda
+from .microfluidics_ui import (
+    add_trench_pillar_toggle, trench_mda_config_from_widget,
+    trench_tracking_config_from_widget, update_trench_pillar_visibility,
+)
 from .output_folder import add_output_folder_controls, apply_output_folder
 from .point_collection import collect_repeated_spectra
 from .plot_workspace import show_plot, show_plot_workspace
@@ -169,6 +180,7 @@ class DemoWidget(QWidget):
         )
         self.loading_settings_box.setLayout(loading_layout)
         loading_shell_layout = QVBoxLayout()
+        add_trench_pillar_toggle(self, loading_shell_layout)
         loading_shell_layout.addWidget(self.loading_settings_box)
 
         # Compatibility fields used by shared workflow code. They are not
@@ -901,19 +913,24 @@ class DemoWidget(QWidget):
         sel_layout.addWidget(self.sel_suppress_pillars_check)
 
         self.sel_constrain_trenches_check = QCheckBox(
-            "Select cells only inside learned trapezoid trenches"
+            "Select cells only inside learned trapezoid trenches (Bud model)"
         )
         self.sel_constrain_trenches_check.setChecked(False)
+        self.sel_constrain_trenches_check.toggled.connect(self.sel_cellpose_combo.setDisabled)
         self.sel_constrain_trenches_check.setToolTip(
-            "Within the circular selection region, send only learned trench "
-            "interiors to Cellpose, close gaps between neighboring cell masks, "
-            "and place background outside the trenches."
+            "Within the circular selection region, use the bundled Bud model "
+            "on each registered trench, keep its native outlines, "
+            "and place background outside the left outer device wall, "
+            "using nearby pixels outside the circle when necessary."
         )
         sel_layout.addWidget(self.sel_constrain_trenches_check)
+        add_trench_selection_filter_controls(self, sel_layout)
 
         self.run_selection_btn = QPushButton("Run automated selection")
         self.run_selection_btn.clicked.connect(self.run_automated_selection)
         sel_layout.addWidget(self.run_selection_btn)
+
+        add_trench_fov_controls(self, sel_layout)
 
         refine_scale_row = QHBoxLayout()
         refine_scale_row.addWidget(QLabel("Refinement scale:"))
@@ -1011,7 +1028,7 @@ class DemoWidget(QWidget):
         af_reject_row.addWidget(self._af_reject_label)
         self.mda_af_reject_input = QDoubleSpinBox()
         self.mda_af_reject_input.setRange(0.1, 1000)
-        self.mda_af_reject_input.setValue(5.5)
+        self.mda_af_reject_input.setValue(DEFAULT_MAX_AUTOFOCUS_Z_SHIFT_UM)
         self.mda_af_reject_input.setDecimals(2)
         self.mda_af_reject_input.setSingleStep(0.5)
         af_reject_row.addWidget(self.mda_af_reject_input)
@@ -1026,6 +1043,17 @@ class DemoWidget(QWidget):
         self.mda_search_pts_input.setValue(8)
         search_pts_row.addWidget(self.mda_search_pts_input)
         mda_advanced_layout.addLayout(search_pts_row)
+
+        laser_exposure_row = QHBoxLayout()
+        self._laser_af_exposure_label = QLabel("Laser autofocus camera exposure (ms):")
+        laser_exposure_row.addWidget(self._laser_af_exposure_label)
+        self.mda_laser_af_exposure_input = QDoubleSpinBox()
+        self.mda_laser_af_exposure_input.setDecimals(3)
+        self.mda_laser_af_exposure_input.setRange(0.001, 1_000_000)
+        self.mda_laser_af_exposure_input.setSingleStep(0.01)
+        self.mda_laser_af_exposure_input.setValue(DEFAULT_LASER_AUTOFOCUS_EXPOSURE_MS)
+        laser_exposure_row.addWidget(self.mda_laser_af_exposure_input)
+        mda_advanced_layout.addLayout(laser_exposure_row)
 
         # Laser autofocus FINE scan range
         fine_range_row = QHBoxLayout()
@@ -1071,13 +1099,12 @@ class DemoWidget(QWidget):
         self.mda_suppress_pillars_check.setChecked(False)
         mda_advanced_layout.addWidget(self.mda_suppress_pillars_check)
         self.mda_constrain_trenches_check = QCheckBox(
-            "Constrain cells to learned trapezoid trenches"
+            "Constrain cells to learned trapezoid trenches (Bud model)"
         )
         self.mda_constrain_trenches_check.setChecked(False)
         self.mda_constrain_trenches_check.setToolTip(
-            "Segment and track only the trench nearest the selection circle's "
-            "center, without circular clipping. Exclude the first 2 flat-tip "
-            "lengths and reject unsafe center-of-mass jumps."
+            "Use the bundled Bud model at native resolution and track cells "
+            "relative to the registered trench walls."
         )
         self.mda_constrain_trenches_check.toggled.connect(
             self._toggle_trench_crop_control
@@ -1091,7 +1118,7 @@ class DemoWidget(QWidget):
         self.mda_max_move_input.setRange(0.1, 10000.0)
         self.mda_max_move_input.setDecimals(1)
         self.mda_max_move_input.setSingleStep(1.0)
-        self.mda_max_move_input.setValue(45.0)
+        self.mda_max_move_input.setValue(DEFAULT_MAX_TRACKING_MOVEMENT_PX)
         max_move_row.addWidget(self.mda_max_move_input)
         mda_advanced_layout.addLayout(max_move_row)
         seg_ch_row = QHBoxLayout()
@@ -1186,6 +1213,14 @@ class DemoWidget(QWidget):
         self.mda_refocus_input.setValue(1)
         refocus_row.addWidget(self.mda_refocus_input)
         mda_advanced_layout.addLayout(refocus_row)
+
+        raman_interval_row = QHBoxLayout()
+        raman_interval_row.addWidget(QLabel("Collect cell Raman every (time points):"))
+        self.mda_raman_interval_input = QSpinBox()
+        self.mda_raman_interval_input.setRange(1, 1_000_000)
+        self.mda_raman_interval_input.setValue(1)
+        raman_interval_row.addWidget(self.mda_raman_interval_input)
+        mda_advanced_layout.addLayout(raman_interval_row)
 
         zrel_row = QHBoxLayout()
         zrel_row.addWidget(QLabel("Z relative (comma-sep um):"))
@@ -1373,6 +1408,7 @@ class DemoWidget(QWidget):
 
         # The workspace releases result references when their tabs are closed.
         self._plot_windows = []
+        update_trench_pillar_visibility(self)
         # attach hover help text to every field
         apply_tooltips(self)
         # # Poll the stage position periodically for the live X/Y/Z readout.
@@ -1737,8 +1773,7 @@ class DemoWidget(QWidget):
     def _toggle_seg_track_fields(self, checked):
         """Show/hide the segment-channel and rescale fields."""
         self.mda_auto_add_cells_check.setVisible(checked)
-        self.mda_suppress_pillars_check.setVisible(checked)
-        self.mda_constrain_trenches_check.setVisible(checked)
+        update_trench_pillar_visibility(self)
         self._max_move_label.setVisible(checked)
         self.mda_max_move_input.setVisible(checked)
         self._seg_ch_label.setVisible(checked)
@@ -1752,11 +1787,17 @@ class DemoWidget(QWidget):
         self._seg_track_cfg_label.setVisible(checked)
         self.mda_track_cfg_input.setVisible(checked)
         self._seg_track_cfg_browse.setVisible(checked)
+        self._toggle_trench_crop_control(self.mda_constrain_trenches_check.isChecked())
 
     def _toggle_trench_crop_control(self, checked):
         """Show that learned trench inputs replace the circular crop."""
 
         enabled = not bool(checked)
+        tracking = self.mda_seg_track_check.isChecked()
+        self._seg_model_label.setText("Trench model: cellpose_buds_ft" if checked else "Cellpose model:")
+        self._seg_scale_label.setText("Native camera resolution (1×)" if checked else "Image rescale factor:")
+        self.mda_seg_model_combo.setVisible(tracking and enabled)
+        self.mda_seg_scale_input.setVisible(tracking and enabled)
         self._seg_crop_label.setEnabled(enabled)
         self.mda_seg_crop_combo.setEnabled(enabled)
         message = (
@@ -1782,8 +1823,8 @@ class DemoWidget(QWidget):
         """Show/hide the MDA autofocus fields based on the chosen object.
 
         - None  : hide everything (no autofocus).
-        - laser : show coarse range/pts AND the laser fine range/pts.
-        - other : show coarse range/pts only (fine is laser-specific).
+        - laser : show coarse/fine scan fields and laser camera exposure.
+        - other : show coarse range/pts only.
         """
         method = (method or "").lower()
         has_autofocus = method not in ("none", "")
@@ -1797,7 +1838,9 @@ class DemoWidget(QWidget):
         self._search_pts_label.setVisible(has_autofocus)
         self.mda_search_pts_input.setVisible(has_autofocus)
 
-        # fine fields: laser only
+        # Laser autofocus settings.
+        self._laser_af_exposure_label.setVisible(is_laser)
+        self.mda_laser_af_exposure_input.setVisible(is_laser)
         self._fine_range_label.setVisible(is_laser)
         self.mda_fine_range_input.setVisible(is_laser)
         self._fine_pts_label.setVisible(is_laser)
@@ -3191,6 +3234,10 @@ class DemoWidget(QWidget):
         except Exception as e:
             self.status.setText(f"Status: add_mask failed -- {e}")
 
+    def run_trench_fov_selection(self):
+        """Run the combined trench survey using demo pixel-to-stage motion."""
+        return start_trench_fov_selection(self, is_demo=True)
+
     def run_automated_selection(self):
         if self.core is None:
             self.status.setText("Status: not connected")
@@ -3269,6 +3316,9 @@ class DemoWidget(QWidget):
                     ),
                     suppress_pillars=suppress_pillars,
                     constrain_trenches=constrain_trenches,
+                    trench_tracking_config=trench_tracking_config_from_widget(self),
+                    minimum_tip_distance_px=float(self.sel_trench_tip_distance_input.value()),
+                    minimum_circularity=float(self.sel_trench_circularity_input.value()),
                 )
             cell_point_count = sum(
                 len(source._points.data)
@@ -3381,6 +3431,7 @@ class DemoWidget(QWidget):
                     constrain_trenches=(
                         self.sel_constrain_trenches_check.isChecked()
                     ),
+                    trench_tracking_config=trench_mda_config_from_widget(self),
                 )
             log.append(
                 "\n--- refinement complete: "
@@ -3686,6 +3737,9 @@ class DemoWidget(QWidget):
             segment_and_track
             and self.mda_constrain_trenches_check.isChecked()
         )
+        trench_config = (
+            trench_mda_config_from_widget(self) if constrain_trench_tracking else None
+        )
         batch = self.selection_results.get(
             "batch", self.sel_batch_combo.currentText() == "True"
         )
@@ -3712,12 +3766,14 @@ class DemoWidget(QWidget):
             self.mda_af_reject_input.value()
         )
         search_pts = int(self.mda_search_pts_input.value())
+        laser_autofocus_exposure_ms = float(self.mda_laser_af_exposure_input.value())
         fine_search_range = float(self.mda_fine_range_input.value())
         fine_search_pts = int(self.mda_fine_pts_input.value())
         total_exp = float(self.mda_exp_input.value())
         loops = int(self.mda_loops_input.value())
         interval = float(self.mda_interval_input.value())
         refocus_every = int(self.mda_refocus_input.value())
+        raman_interval_timepoints = int(self.mda_raman_interval_input.value())
         segment_channel = self.mda_seg_ch_combo.currentText() or "BF"
         seg_scale = float(self.mda_seg_scale_input.value())
         cellpose_model = self.mda_seg_model_combo.currentText() or "cyto2"
@@ -3791,6 +3847,7 @@ class DemoWidget(QWidget):
                     maximum_tracking_movement_px=maximum_tracking_movement_px,
                     auto_add_new_cells=auto_add_new_cells,
                     constrain_trench_tracking=constrain_trench_tracking,
+                    trench_tracking_config=trench_config,
                     scale=seg_scale,
                     segment_channel=segment_channel,
                     cellpose_model=cellpose_model,
@@ -3798,10 +3855,12 @@ class DemoWidget(QWidget):
                     tracking_config=tracking_config,
                     raman_glass_offset=raman_offset,
                     autofocus_search_range=af_range,
+                    laser_autofocus_exposure_ms=laser_autofocus_exposure_ms,
                     search_pts=search_pts,
                     fine_search_range=fine_search_range,
                     fine_search_pts=fine_search_pts,
                     refocus_every=refocus_every,
+                    raman_interval_timepoints=raman_interval_timepoints,
                     image_x=img_x,
                     image_y=img_y,
                     skip_imaging_for_same_pos=True,
@@ -3818,6 +3877,7 @@ class DemoWidget(QWidget):
                 self.core.register_mda_engine(engine)
 
                 self.mda_writer = RamanTiffAndNumpyWriter(out_dir)
+                engine.tracking_writer = self.mda_writer
                 engine.aiming_sources = sources
 
                 point_transformer = self._make_point_transformer(sq_size, sq_n)
@@ -3860,6 +3920,12 @@ class DemoWidget(QWidget):
 
                 if "raman" in final_seq.metadata:
                     final_seq.metadata["raman"]["z"] = raman_z_indices
+                    final_seq.metadata["raman"]["refocus_every"] = refocus_every
+                    final_seq.metadata["raman"]["raman_interval_timepoints"] = raman_interval_timepoints
+                    if trench_config is not None:
+                        final_seq.metadata["raman"]["trench_pitch_px"] = trench_config.pitch_px
+                    if autofocus_enabled and autofocus_object == "laser":
+                        final_seq.metadata["raman"]["laser_autofocus_exposure_ms"] = laser_autofocus_exposure_ms
                     final_seq.metadata["raman"]["channel"] = "RM"
                 else:
                     print(
@@ -3871,6 +3937,7 @@ class DemoWidget(QWidget):
                     f"Starting MDA: {loops} loops, interval={interval}s, "
                     f"z_rel={z_relative}, raman_z={raman_z_indices}, "
                     f"autofocus={autofocus_enabled} ({af_choice}), "
+                    f"laser_af_exposure_ms={laser_autofocus_exposure_ms:g}, "
                     f"max_af_jump={maximum_autofocus_z_shift_um}um, "
                     f"segment_and_track={segment_and_track}, "
                     f"max_tracking_movement={maximum_tracking_movement_px}px, "
@@ -3880,6 +3947,7 @@ class DemoWidget(QWidget):
                     f"{constrain_trench_tracking}, "
                     f"search_pts={search_pts}, fine_range={fine_search_range}, "
                     f"fine_pts={fine_search_pts}, refocus_every={refocus_every}, "
+                    f"cell_raman_every={raman_interval_timepoints}, "
                     f"image=({img_x}x{img_y}), "
                     f"extra channels={[ch for ch, _ in extra_channels]}, "
                     f"demo_cell_points={demo_cell_point_count}, "

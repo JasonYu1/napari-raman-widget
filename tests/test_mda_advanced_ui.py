@@ -14,6 +14,11 @@ from qtpy import QtWidgets
 from qtpy.QtCore import QCoreApplication, QEvent
 
 from napari_raman_widget.ui_helpers import make_collapsible
+from napari_raman_widget.live_cell_tracking import (
+    DEFAULT_LASER_AUTOFOCUS_EXPOSURE_MS, DEFAULT_MAX_AUTOFOCUS_Z_SHIFT_UM,
+    DEFAULT_MAX_TRACKING_MOVEMENT_PX,
+)
+from napari_raman_widget.microfluidics_ui import update_trench_pillar_visibility
 
 
 PACKAGE = Path(__file__).resolve().parents[1] / "napari_raman_widget"
@@ -26,8 +31,8 @@ STANDARD = (
 ADVANCED = (
     "mda_afp_input", "mda_imgp_input", "mda_af_range_input",
     "mda_af_reject_input",
-    "mda_search_pts_input", "mda_fine_range_input", "mda_fine_pts_input",
-    "mda_seg_track_check", "mda_refocus_input",
+    "mda_search_pts_input", "mda_laser_af_exposure_input", "mda_fine_range_input", "mda_fine_pts_input",
+    "mda_seg_track_check", "mda_refocus_input", "mda_raman_interval_input",
 )
 TRACKING = (
     "mda_auto_add_cells_check", "mda_suppress_pillars_check",
@@ -38,16 +43,28 @@ TRACKING = (
 )
 
 
-def make_mda_owner(filename):
+def make_mda_owner(filename, *, show_trench_pillar_options=True):
     source = (PACKAGE / filename).read_text(encoding="utf-8")
     owner = QtWidgets.QWidget()
+    owner.show_trench_pillar_options_check = QtWidgets.QCheckBox(owner)
+    owner.show_trench_pillar_options_check.setChecked(show_trench_pillar_options)
+    owner.show_trench_pillar_options_check.hide()
+    owner.show_trench_pillar_options_check.toggled.connect(
+        lambda _checked: update_trench_pillar_visibility(owner)
+    )
     owner.sel_af_combo = QtWidgets.QComboBox(owner)
     owner.sel_af_combo.addItems(["laser", "None", "image"])
     namespace = {name: getattr(QtWidgets, name) for name in (
         "QVBoxLayout", "QHBoxLayout", "QLabel", "QLineEdit",
         "QDoubleSpinBox", "QSpinBox", "QCheckBox", "QComboBox", "QPushButton",
     )}
-    namespace.update(self=owner, make_collapsible=make_collapsible)
+    namespace.update(
+        self=owner, make_collapsible=make_collapsible,
+        update_trench_pillar_visibility=update_trench_pillar_visibility,
+        DEFAULT_MAX_TRACKING_MOVEMENT_PX=DEFAULT_MAX_TRACKING_MOVEMENT_PX,
+        DEFAULT_MAX_AUTOFOCUS_Z_SHIFT_UM=DEFAULT_MAX_AUTOFOCUS_Z_SHIFT_UM,
+        DEFAULT_LASER_AUTOFOCUS_EXPOSURE_MS=DEFAULT_LASER_AUTOFOCUS_EXPOSURE_MS,
+    )
     methods = [node for node in ast.walk(ast.parse(source))
                if isinstance(node, ast.FunctionDef) and node.name in {
                    "_toggle_autofocus_fields", "_toggle_seg_track_fields",
@@ -98,8 +115,11 @@ class MdaAdvancedUiTests(unittest.TestCase):
                 advanced = owner.mda_advanced_box
                 self.assertEqual(advanced.title(), "Advanced")
                 self.assertFalse(advanced.isChecked())
-                self.assertEqual(owner.mda_af_reject_input.value(), 5.5)
-                self.assertEqual(owner.mda_max_move_input.value(), 45.0)
+                self.assertEqual(owner.mda_af_reject_input.value(), 8.5)
+                self.assertEqual(owner.mda_laser_af_exposure_input.value(), .1)
+                self.assertEqual(owner.mda_max_move_input.value(), 35.0)
+                self.assertEqual(owner.mda_raman_interval_input.value(), 1)
+                self.assertEqual(owner.mda_raman_interval_input.minimum(), 1)
                 for name in STANDARD:
                     control = getattr(owner, name)
                     self.assertTrue(control.isVisible(), name)
@@ -125,10 +145,12 @@ class MdaAdvancedUiTests(unittest.TestCase):
                     self.assertFalse(getattr(owner, name).isVisible(), name)
                 owner.mda_af_range_input.setValue(12.5)
                 owner.mda_af_reject_input.setValue(7.25)
+                owner.mda_laser_af_exposure_input.setValue(.037)
                 owner.mda_search_pts_input.setValue(15)
                 owner.mda_afp_input.setText("0, 3")
                 owner.mda_imgp_input.setText("2")
                 owner.mda_refocus_input.setValue(4)
+                owner.mda_raman_interval_input.setValue(7)
                 owner.mda_max_move_input.setValue(27.5)
                 owner.mda_seg_track_check.setChecked(True)
                 for name in TRACKING:
@@ -139,10 +161,12 @@ class MdaAdvancedUiTests(unittest.TestCase):
                 advanced.setChecked(True)
                 self.assertEqual(owner.mda_af_range_input.value(), 12.5)
                 self.assertEqual(owner.mda_af_reject_input.value(), 7.25)
+                self.assertEqual(owner.mda_laser_af_exposure_input.value(), .037)
                 self.assertEqual(owner.mda_search_pts_input.value(), 15)
                 self.assertEqual(owner.mda_afp_input.text(), "0, 3")
                 self.assertEqual(owner.mda_imgp_input.text(), "2")
                 self.assertEqual(owner.mda_refocus_input.value(), 4)
+                self.assertEqual(owner.mda_raman_interval_input.value(), 7)
                 self.assertEqual(owner.mda_max_move_input.value(), 27.5)
                 self.assertTrue(owner.mda_seg_track_check.isChecked())
                 for name in TRACKING:
@@ -163,6 +187,10 @@ class MdaAdvancedUiTests(unittest.TestCase):
                     self.assertEqual(owner.mda_af_reject_input.isVisible(),
                                      method != "None")
                     self.assertEqual(owner.mda_fine_range_input.isVisible(),
+                                     method == "laser")
+                    self.assertEqual(owner.mda_laser_af_exposure_input.isVisible(),
+                                     method == "laser")
+                    self.assertEqual(owner._laser_af_exposure_label.isVisible(),
                                      method == "laser")
 
     def test_trench_mode_disables_circular_crop_control(self):

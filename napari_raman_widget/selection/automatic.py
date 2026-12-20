@@ -11,17 +11,35 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 from tqdm.auto import tqdm
 
+from napari_raman_widget.cellpose_segmentation import (
+    DEFAULT_CELLPOSE_CELLPROB_THRESHOLD,
+    DEFAULT_CELLPOSE_DIAMETER_PX,
+)
+from napari_raman_widget.circularity_merge import merge_cellpose_labels
 from napari_raman_widget.calibration.models import (
     apply_vandermonde_model,
     load_vandermonde_model,
 )
 from napari_raman_widget.engine_compat import make_pillar_shape_filter
 from napari_raman_widget.trench_tracking import (
+    DEFAULT_TRENCH_CONFIG,
+    TrenchTrackingConfig,
     filter_labels_to_trenches,
+    geometry_with_bud_outlines,
+    nearest_trench_index,
     registered_trench_geometry,
 )
 
 from .masks import get_n_most_centered_coms
+from .bud_masks import most_centered_native_aims, native_owner, segment_bud_selection
+from .refine import _reusable_cellpose_segmenter
+from .trench_cell_filters import (
+    DEFAULT_MIN_TIP_DISTANCE_PX,
+    DEFAULT_MIN_CIRCULARITY,
+    filter_trench_selection_labels,
+    validate_trench_cell_filters,
+)
+from .trench_outer_wall import outer_wall_boundary_x
 
 __all__ = ["automated_point_selections"]
 
@@ -92,21 +110,9 @@ def _retain_same_label_refinements(
         raise ValueError("cell_point_refiner must preserve the cell point shape.")
     mask = np.asarray(labels)
     accepted = original.copy()
-    height, width = mask.shape
     for index, (before, after) in enumerate(zip(original, refined, strict=True)):
-        before_pixel = np.rint(before).astype(int)
-        after_pixel = np.rint(after).astype(int)
-        before_inside = (
-            0 <= before_pixel[0] < height and 0 <= before_pixel[1] < width
-        )
-        after_inside = (
-            0 <= after_pixel[0] < height and 0 <= after_pixel[1] < width
-        )
-        if not before_inside or not after_inside:
-            continue
-        before_label = int(mask[tuple(before_pixel)])
-        after_label = int(mask[tuple(after_pixel)])
-        if before_label != 0 and after_label == before_label:
+        before_label = native_owner(mask, before)
+        if before_label and native_owner(mask, after) == before_label:
             accepted[index] = after
     return accepted
 
@@ -181,11 +187,12 @@ def _segment_trench_cellpose_input(
     factor = max(1, int(upsample))
     enlarged = np.repeat(np.repeat(crop, factor, axis=0), factor, axis=1)
     enlarged_mask = np.asarray(
-        segment_single_img(
+        _reusable_cellpose_segmenter(cellpose_model)(
             enlarged,
             scale=1,
             crop=False,
-            cellpose_model=cellpose_model,
+            diameter_px=DEFAULT_CELLPOSE_DIAMETER_PX * factor,
+            cellprob_threshold=DEFAULT_CELLPOSE_CELLPROB_THRESHOLD,
         )
     )
     if enlarged_mask.ndim != 2:
@@ -193,6 +200,9 @@ def _segment_trench_cellpose_input(
     restored_crop = enlarged_mask[::factor, ::factor]
     restored_crop = restored_crop[: crop.shape[0], : crop.shape[1]]
     restored_crop = np.where(allowed_crop, restored_crop, 0)
+    # This also serves the automated trench FOV survey. Merge before counting
+    # cells, applying selection quality gates, or calculating their centers.
+    restored_crop = merge_cellpose_labels(restored_crop, allowed_mask=allowed_crop)
     restored = np.zeros(frame.shape, dtype=restored_crop.dtype)
     restored[y0:y1, x0:x1] = restored_crop
     return restored
@@ -238,6 +248,183 @@ def _background_point_in_region(
     )
     index = int(np.argmin(np.linalg.norm(candidates - reference, axis=1)))
     return candidates[index].astype(float)
+
+
+def _background_point_left_of_trenches(
+    label_mask: np.ndarray,
+    trench_union: np.ndarray,
+    allowed_mask: np.ndarray,
+    *,
+    outer_wall_x: np.ndarray,
+    threshold: float,
+    center: tuple[float, float] | None,
+    preferred_gap_px: float = 45.0,
+    maximum_gap_px: float = 50.0,
+    minimum_gap_px: float = 15.0,
+    allow_outside_circle: bool = True,
+    exclusion_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Choose nearby background outside the verified outer device wall.
+
+    ``trench_union`` contains all raw trench interiors before circle clipping.
+    ``outer_wall_x`` is the BF-confirmed outer wall's X coordinate at each row;
+    trench tips alone do not describe the edge of the device. The point remains
+    at least ``minimum_gap_px`` left of the wall, including its dark rim/halo.
+    ``allowed_mask`` is the preferred circle
+    region; if it contains no eligible pixel, the same nearby strip outside the
+    circle may be used. ``exclusion_mask`` is respected in both cases.
+    Clearance is a preference within the
+    nearby left strip; it never sends a point farther away or to another side.
+    """
+    labels = np.asarray(label_mask)
+    trenches = np.asarray(trench_union, dtype=bool)
+    allowed = np.asarray(allowed_mask, dtype=bool)
+    if labels.ndim != 2 or trenches.shape != labels.shape or allowed.shape != labels.shape:
+        raise ValueError("Background and trench regions must match the label image")
+    wall_x = np.asarray(outer_wall_x, dtype=float)
+    if wall_x.shape != (labels.shape[0],) or not np.all(np.isfinite(wall_x)):
+        raise ValueError("Outer device wall must contain a finite X coordinate for every image row")
+    excluded = np.zeros(labels.shape, dtype=bool) if exclusion_mask is None else np.asarray(exclusion_mask, dtype=bool)
+    if excluded.shape != labels.shape:
+        raise ValueError("Background exclusion region must match the label image")
+    if not np.isfinite(threshold) or threshold < 0:
+        raise ValueError("Background threshold must be finite and nonnegative")
+    if (not np.isfinite(preferred_gap_px) or not np.isfinite(maximum_gap_px)
+            or not np.isfinite(minimum_gap_px)
+            or not 0 < minimum_gap_px <= preferred_gap_px <= maximum_gap_px):
+        raise ValueError("Background gaps must be finite, positive, and ordered")
+    reference = (
+        np.asarray(labels.shape, dtype=float) / 2.0
+        if center is None else np.asarray(center, dtype=float)
+    )
+    if reference.shape != (2,) or not np.all(np.isfinite(reference)):
+        raise ValueError("Background center must contain finite (y, x) coordinates")
+    if not np.any(trenches):
+        raise ValueError("No registered trench structure is available for background placement")
+    gap = wall_x[:, None] - np.arange(labels.shape[1])[None, :]
+    near_left = (gap >= minimum_gap_px) & (gap <= maximum_gap_px)
+    region = near_left & ~trenches & ~excluded
+    background = labels == 0
+    candidates = np.argwhere(region & allowed & background)
+    if not len(candidates) and allow_outside_circle:
+        candidates = np.argwhere(region & background)
+    if not len(candidates):
+        raise ValueError(
+            "No background pixel "
+            + ("in the image" if allow_outside_circle else "inside the selection circle")
+            + " lies outside the left outer device wall "
+            f"({minimum_gap_px:g}–{maximum_gap_px:g} px away). "
+            "Reposition the FOV to leave room on the left."
+        )
+    if np.any(~background):
+        clearance = distance_transform_edt(background)
+        clear = candidates[clearance[tuple(candidates.T)] >= float(threshold)]
+        if len(clear):
+            candidates = clear
+    candidate_gaps = gap[tuple(candidates.T)]
+    distance = (candidates[:, 0] - reference[0]) ** 2 + (candidate_gaps - preferred_gap_px) ** 2
+    index = int(np.argmin(distance))
+    return candidates[index].astype(float)
+
+
+def _background_point_left_of_circle(
+    label_mask: np.ndarray,
+    trench_union: np.ndarray,
+    *,
+    center: tuple[float, float] | None,
+    outer_wall_x: np.ndarray | None = None,
+    exclusion_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Use the specified exterior fallback: 250 camera pixels left of center.
+
+    The Y coordinate is unchanged and the circle does not clip this point.
+    When BF wall detection failed, this is the user's fixed exterior offset
+    for this device, not a newly verified wall measurement. Never clamp an
+    off-camera point back toward the device or substitute an inter-trench gap.
+    A known wall boundary and foreground/exclusion masks still take priority.
+    """
+    labels = np.asarray(label_mask)
+    trenches = np.asarray(trench_union, dtype=bool)
+    if labels.ndim != 2 or trenches.shape != labels.shape or not labels.size:
+        raise ValueError("Background and trench regions must match a nonempty image")
+    reference = (
+        np.asarray(labels.shape, dtype=float) / 2.0
+        if center is None else np.asarray(center, dtype=float)
+    )
+    if reference.shape != (2,) or not np.all(np.isfinite(reference)):
+        raise ValueError("Background center must contain finite (y, x) coordinates")
+    point = reference - np.asarray([0.0, 250.0])
+    if np.any(point < 0) or np.any(point >= np.asarray(labels.shape)):
+        raise ValueError("The point 250 px left of the circle center is outside the camera image")
+    occupied_columns = np.flatnonzero(np.any(trenches, axis=0))
+    if not len(occupied_columns):
+        raise ValueError("No registered trench structure is available for background placement")
+    if point[1] >= occupied_columns[0]:
+        raise ValueError("The 250 px-left point is not left of the entire registered trench structure")
+    # Without a measured wall, stay beyond the device's entire expected
+    # platform: the wall search extends up to 120 px outward from the tips,
+    # plus the same 15 px wall/halo clearance used by normal placement.
+    if outer_wall_x is None and occupied_columns[0] - point[1] < 135.0:
+        raise ValueError("The 250 px-left point is too close to the registered device exterior")
+    row, column = point.astype(int)
+    if labels[row, column] != 0 or trenches[row, column]:
+        raise ValueError("The 250 px-left point overlaps a cell or trench")
+    if exclusion_mask is not None:
+        excluded = np.asarray(exclusion_mask, dtype=bool)
+        if excluded.shape != labels.shape:
+            raise ValueError("Background exclusion region must match the label image")
+        if excluded[row, column]:
+            raise ValueError("The 250 px-left point overlaps an excluded region")
+    if outer_wall_x is not None:
+        wall = np.asarray(outer_wall_x, dtype=float)
+        if wall.shape != (labels.shape[0],) or not np.all(np.isfinite(wall)):
+            raise ValueError("Outer device wall must contain a finite X coordinate for every image row")
+        if wall[row] - point[1] < 15.0:
+            raise ValueError("The 250 px-left point is not outside the detected outer device wall")
+    return point
+
+
+def _trench_background_point(
+    image: np.ndarray,
+    geometry: Any,
+    label_mask: np.ndarray,
+    trench_union: np.ndarray,
+    allowed_mask: np.ndarray,
+    *,
+    threshold: float,
+    center: tuple[float, float] | None,
+    exclusion_mask: np.ndarray | None = None,
+    config: TrenchTrackingConfig | None = None,
+) -> tuple[np.ndarray, str | None]:
+    """Prefer the measured exterior wall, then the fixed 250 px-left point.
+
+    The second result is the failed primary-placement reason, for the caller's
+    log. No segmentation masks, cell targets, or registered geometry change.
+    """
+    wall_x = None
+    try:
+        wall_x = (
+            outer_wall_boundary_x(image, geometry)
+            if config is None
+            else outer_wall_boundary_x(image, geometry, config=config)
+        )
+        point = _background_point_left_of_trenches(
+            label_mask, trench_union, allowed_mask,
+            outer_wall_x=wall_x, threshold=threshold, center=center,
+            exclusion_mask=exclusion_mask,
+        )
+        return point, None
+    except ValueError as error:
+        try:
+            point = _background_point_left_of_circle(
+                label_mask, trench_union, center=center,
+                outer_wall_x=wall_x, exclusion_mask=exclusion_mask,
+            )
+        except ValueError as fallback_error:
+            raise ValueError(
+                f"{error}; 250 px-left background fallback unavailable: {fallback_error}"
+            ) from fallback_error
+        return point, str(error)
 
 
 def _fill_interlabel_trench_gaps(
@@ -355,6 +542,10 @@ def automated_point_selections(
     cell_point_refiner: Callable[[np.ndarray], np.ndarray] | None = None,
     suppress_pillars: bool = False,
     constrain_trenches: bool = False,
+    minimum_tip_distance_px: float = DEFAULT_MIN_TIP_DISTANCE_PX,
+    minimum_circularity: float = DEFAULT_MIN_CIRCULARITY,
+    *,
+    trench_tracking_config: TrenchTrackingConfig = DEFAULT_TRENCH_CONFIG,
 ):
     """Segment images and add automatically selected Raman targets.
 
@@ -405,7 +596,14 @@ def automated_point_selections(
         When true, fit one global rotation and translation of the learned
         trapezoid lattice, segment only cap-aware trench pixels inside the
         circular selection region, and place the optional background target
-        inside that circle but outside every registered trench.
+        outside the BF-confirmed left outer device wall, preferring the circle
+        and allowing nearby outside-circle background when necessary.
+    minimum_tip_distance_px, minimum_circularity
+        Trench-only whole-mask selection thresholds. The distance is measured
+        inward along the trench from its flat closed tip to the mask centroid.
+        Circularity is 4*pi*area/perimeter**2. Zero disables the respective gate.
+    trench_tracking_config
+        Lattice parameters to use when constraining selection to trenches.
 
     Returns
     -------
@@ -420,6 +618,8 @@ def automated_point_selections(
         raise ValueError(
             "N must be at least one."
         )
+    if constrain_trenches:
+        validate_trench_cell_filters(minimum_tip_distance_px, minimum_circularity)
 
     no_autofocus = _is_no_autofocus(
         autofocus_object
@@ -484,7 +684,7 @@ def automated_point_selections(
         selection_circle_mask = None
         raw_trench_union = None
         if constrain_trenches:
-            trench_geometry = registered_trench_geometry(image)
+            trench_geometry = registered_trench_geometry(image, config=trench_tracking_config)
             if not trench_geometry.geometry_valid:
                 mask = np.zeros(image.shape, dtype=np.uint32)
                 masks.append(mask)
@@ -520,14 +720,18 @@ def automated_point_selections(
             segmentation_image = image
 
         if constrain_trenches:
-            # The circle chooses the ROI; learned geometry removes walls,
-            # gaps, and the closed-tip cap within that ROI.
-            mask = _segment_trench_cellpose_input(
-                segmentation_image,
-                trench_safe_mask,
-                upsample=cellpose_upsample,
-                cellpose_model=cellpose_model,
+            # An unchanged stage position must use the same fixed trench as
+            # live tracking. Independently recentered cells get their own FOV.
+            indices = None
+            if not center_cell:
+                anchor = center if center is not None else (np.asarray(image.shape) - 1) / 2
+                index = nearest_trench_index(trench_geometry.trench_masks, anchor)
+                indices = () if index is None else (index,)
+            mask = segment_bud_selection(
+                image, trench_geometry, region=selection_circle_mask,
+                trench_indices=indices, config=trench_tracking_config,
             )
+            trench_geometry = geometry_with_bud_outlines(trench_geometry, mask, indices)
         elif int(cellpose_upsample) > 1:
             from napari_raman_widget.demo.cellpose import (
                 segment_upsampled_demo_region,
@@ -583,10 +787,20 @@ def automated_point_selections(
         else:
             mask = raw_mask
         if constrain_trenches:
+            # Reject complete source masks before clipping can split a merged
+            # object into seemingly round fragments with new label IDs.
+            mask = filter_trench_selection_labels(
+                mask, trench_geometry, image.shape,
+                minimum_tip_distance_px=minimum_tip_distance_px,
+                minimum_circularity=minimum_circularity,
+                config=trench_tracking_config,
+            )
             trench_result = filter_labels_to_trenches(
                 image,
                 mask,
+                config=trench_tracking_config,
                 pose_override=trench_geometry.pose,
+                geometry=trench_geometry,
             )
             mask = trench_result.filtered_labels
             trench_safe_mask = (
@@ -594,13 +808,12 @@ def automated_point_selections(
                 & selection_circle_mask
             )
             mask = np.where(trench_safe_mask, mask, 0)
-            circle_safe_masks = tuple(
-                np.asarray(safe_mask, dtype=bool) & selection_circle_mask
-                for safe_mask in trench_geometry.safe_masks
-            )
-            mask = _fill_interlabel_trench_gaps(
-                mask,
-                circle_safe_masks,
+            # Clipping at the selection circle can change a mask's shape.
+            mask = filter_trench_selection_labels(
+                mask, trench_geometry, image.shape,
+                minimum_tip_distance_px=minimum_tip_distance_px,
+                minimum_circularity=minimum_circularity,
+                config=trench_tracking_config,
             )
             if trench_result.geometry_valid:
                 print(
@@ -638,15 +851,13 @@ def automated_point_selections(
         selection_radius = np.inf if center_cell else radius
         if constrain_trenches:
             cell_limit = requested_points - (0 if no_autofocus else 1)
-            cell_points = get_n_most_centered_coms(
+            cell_points = most_centered_native_aims(
                 mask,
                 N=cell_limit,
                 center=center,
                 radius=selection_radius,
-                autofocus_object=None,
-                bkd_threshold=bkd_thres,
                 exclusion_mask=selection_exclusion_mask,
-                exclusion_margin=0,
+                source_labels=raw_mask,
             )
             if no_autofocus:
                 selected_points = cell_points
@@ -657,12 +868,29 @@ def automated_point_selections(
                         pillar_removed_mask,
                         dtype=bool,
                     )
-                background_point = _background_point_in_region(
-                    mask,
-                    background_allowed,
-                    threshold=bkd_thres,
-                    center=center,
-                )
+                try:
+                    background_point, fallback_reason = _trench_background_point(
+                        image,
+                        trench_geometry,
+                        mask,
+                        raw_trench_union,
+                        background_allowed,
+                        threshold=bkd_thres,
+                        center=center,
+                        exclusion_mask=pillar_removed_mask,
+                        config=trench_tracking_config,
+                    )
+                except ValueError as error:
+                    print(f"Trench selection at position {position_index}: {error}; skipping field.")
+                    selected_by_position.append(np.empty((0, 2), dtype=float))
+                    continue
+                if fallback_reason is not None:
+                    print(f"Trench selection at position {position_index}: background fallback "
+                          f"at Y={background_point[0]:.1f}, X={background_point[1]:.1f} "
+                          f"(250 px left of circle center); {fallback_reason}; keeping field.")
+                elif not selection_circle_mask[tuple(background_point.astype(int))]:
+                    print(f"Trench selection at position {position_index}: background "
+                          "placed outside the left outer device wall and selection circle.")
                 selected_points = np.vstack((background_point, cell_points))
         else:
             selected_points = get_n_most_centered_coms(
@@ -787,6 +1015,7 @@ def automated_point_selections(
             no_autofocus=no_autofocus,
             center=center,
             block_mda=block_mda,
+            constrain_trenches=constrain_trenches,
         )
 
     return _finish_original_position_selection(
@@ -844,6 +1073,7 @@ def _finish_centered_selection(
     no_autofocus: bool,
     center: tuple[float, float] | None,
     block_mda: bool = False,
+    constrain_trenches: bool = False,
 ):
     """Create point sources for independently centered cells."""
     new_sequence = sequence.replace(
@@ -902,7 +1132,7 @@ def _finish_centered_selection(
                 image_center_yx,
             )
 
-            if point_transformer.multiplier <= 1:
+            if not constrain_trenches and point_transformer.multiplier <= 1:
                 _add_point(
                     sources[0],
                     new_position_index,

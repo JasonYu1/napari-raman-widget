@@ -61,17 +61,17 @@ class LearnedTrenchGeometryTests(unittest.TestCase):
 
         np.testing.assert_allclose(restored, points, atol=1e-10)
 
-    def test_safe_mask_excludes_two_tip_lengths_inward(self):
+    def test_safe_mask_excludes_half_a_tip_length_inward(self):
         pose = TrenchPose(angle_deg=2.75, shift_yx=(7.5, -13.0), score=1.0)
         geometry = registered_trench_geometry(
             np.zeros(SHAPE, dtype=np.float32),
             pose_override=pose,
         )
         _, tip, inward, tip_length = trench_axis(pose)
-        exclusion_depth = 2.0 * tip_length
-        inside_cap = np.rint(tip + inward * (exclusion_depth - 5)).astype(int)
-        # This location was excluded by 2.5d but must be available at 2d.
-        past_cap = np.rint(tip + inward * (exclusion_depth + 5)).astype(int)
+        exclusion_depth = 0.5 * tip_length
+        inside_cap = np.rint(tip + inward * (exclusion_depth - 2)).astype(int)
+        # This location was excluded by 1d but must be available at 0.5d.
+        past_cap = np.rint(tip + inward * (exclusion_depth + 4)).astype(int)
 
         self.assertAlmostEqual(tip_length, 17.0, places=10)
         self.assertTrue(geometry.geometry_valid)
@@ -86,6 +86,23 @@ class LearnedTrenchGeometryTests(unittest.TestCase):
     def test_negative_tip_exclusion_multiplier_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "tip_exclusion"):
             replace(DEFAULT_TRENCH_CONFIG, tip_exclusion_depth_multiplier=-0.1)
+
+    def test_admission_extends_28_native_pixels_along_open_end(self):
+        pose = TrenchPose(angle_deg=13., shift_yx=(7.,-12.), score=1.)
+        im = np.zeros(SHAPE, dtype=np.uint8)
+        before = registered_trench_geometry(im, replace(DEFAULT_TRENCH_CONFIG, opening_extension_px=0),
+                                            pose_override=pose)
+        after = registered_trench_geometry(im, pose_override=pose)
+        vertices, tip, axis, _ = trench_axis(pose)
+        mouth = (vertices[2] + vertices[3]) / 2
+        self.assertTrue(np.array_equal(before.trench_masks[4], after.trench_masks[4]))
+        self.assertFalse(np.any(before.safe_masks[4] & ~after.safe_masks[4]))
+        for mask in (before, after):
+            self.assertFalse(mask.safe_masks[4][tuple(np.rint(tip).astype(int))])
+        depths = [(np.argwhere(mask.safe_masks[4]) - mouth) @ axis for mask in (before, after)]
+        self.assertAlmostEqual(depths[1].max() - depths[0].max(), 28., delta=1.)
+        with self.assertRaisesRegex(ValueError, "opening_extension_px"):
+            replace(DEFAULT_TRENCH_CONFIG, opening_extension_px=float("inf"))
 
 
 class TrenchConstraintTrackerTests(unittest.TestCase):
@@ -122,9 +139,32 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
         self.assertTrue(update.accepted[0], update.reasons)
         return tracker, update
 
-    def test_more_than_forty_five_pixels_is_held_without_poisoning_next_frame(self):
+    def test_older_config_with_lower_area_bound_still_requires_half(self):
+        tracker, _ = self.initialize(TrenchConstraintTracker(replace(
+            DEFAULT_TRENCH_CONFIG, track_cell_appearance=False, minimum_area_ratio=.40,
+            minimum_cell_area_px=150,
+        )))
+        with patch("napari_raman_widget.trench_tracking._template_candidate",
+                   return_value=(POINT, 1.0, True)):
+            result = self.update(tracker, 1, self.target, cell_mask(POINT, radius=8))
+        self.assertFalse(result.accepted[0])
+        self.assertIn("area_continuity", result.reasons[0])
+
+    def test_two_marks_in_one_cell_hold_with_legacy_refinement(self):
+        mask = cell_mask(POINT)
+        other = POINT + (0, 4)
+        tracker = TrenchConstraintTracker(replace(DEFAULT_TRENCH_CONFIG, track_cell_appearance=False))
+        with patch("napari_raman_widget.trench_tracking._cell_watershed", return_value=mask):
+            output = tracker.update(
+                0, 0, self.image, [self.target, TrenchTarget("second", other, other)],
+                mask.astype(np.uint16), 1, pose_override=self.pose,
+            )
+        self.assertEqual(output.reasons, ("raman_marked_cell", "raman_marked_cell"))
+        np.testing.assert_array_equal(output.points_yx, [POINT, other])
+
+    def test_more_than_thirty_five_pixels_is_held_without_poisoning_next_frame(self):
         tracker, _ = self.initialize()
-        far = POINT + (0, 46)
+        far = POINT + (0, 36)
         with patch(
             "napari_raman_widget.trench_tracking._template_candidate",
             return_value=(far, 1.0, True),
@@ -140,7 +180,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
         self.assertIn("maximum_step", rejected.reasons[0])
         np.testing.assert_allclose(rejected.points_yx[0], POINT)
 
-        boundary = POINT + (0, 45)
+        boundary = POINT + (0, 35)
         with patch(
             "napari_raman_widget.trench_tracking._template_candidate",
             return_value=(boundary, 1.0, True),
@@ -152,7 +192,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
                 cell_mask(boundary),
             )
         self.assertTrue(accepted.accepted[0], accepted.reasons)
-        self.assertAlmostEqual(accepted.results[0].step_px, 45.0)
+        self.assertAlmostEqual(accepted.results[0].step_px, 35.0)
         np.testing.assert_allclose(accepted.points_yx[0], boundary)
 
     def test_motion_gate_is_corrected_for_global_device_translation(self):
@@ -228,7 +268,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
 
     def test_target_inside_closed_tip_cap_is_held(self):
         _, tip, inward, tip_length = trench_axis(self.pose)
-        in_cap = tip + inward * (2.0 * tip_length - 10)
+        in_cap = tip + inward * (0.5 * tip_length - 1.5)
         tracker = TrenchConstraintTracker()
 
         update = self.update(
@@ -239,7 +279,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
         )
 
         self.assertFalse(update.accepted[0])
-        self.assertIn("template_confidence", update.reasons[0])
+        self.assertIn("same_trench_interior", update.reasons[0])
         np.testing.assert_allclose(update.points_yx[0], in_cap)
 
     def test_track_cannot_jump_to_an_adjacent_trench(self):
@@ -311,7 +351,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
         np.testing.assert_allclose(update.points_yx[0], POINT)
         self.assertEqual(update.labels[tuple(POINT.astype(int))], 1)
 
-    def test_proposal_on_neighbor_is_held_when_original_cell_is_visible(self):
+    def test_wrong_particle_proposal_keeps_original_visible_cell_as_tentative(self):
         tracker, _ = self.initialize()
         trusted = tracker._positions[0].targets["cell-1"]
         neighbor = POINT + (0, 40)
@@ -321,7 +361,8 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
             0, 1, self.image, [TrenchTarget("cell-1", POINT, neighbor)],
             labels, pose_override=self.pose,
         )
-        self.assertEqual(update.reasons, ("cell_identity",))
+        self.assertEqual(update.reasons, ("on_cell_fallback",))
+        self.assertEqual(update.results[0].identity_reason, "cell_identity")
         np.testing.assert_allclose(update.points_yx[0], POINT)
         self.assertIs(tracker._positions[0].targets["cell-1"], trusted)
 
@@ -341,8 +382,10 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
         self.assertIn("same_cell", update.reasons[0])
         np.testing.assert_allclose(update.points_yx[0], POINT)
 
-    def test_missing_original_mask_cannot_reassign_to_neighbor_within_45_pixels(self):
-        tracker, _ = self.initialize()
+    def test_reachable_edge_of_neighbor_does_not_replace_verified_identity(self):
+        tracker, _ = self.initialize(TrenchConstraintTracker(replace(
+            DEFAULT_TRENCH_CONFIG, track_cell_appearance=False, maximum_step_px=45,
+        )))
         trusted = tracker._positions[0].targets["cell-1"]
         neighbor = POINT + (0, 40)
         labels = cell_mask(neighbor).astype(np.uint16) * 77
@@ -350,8 +393,10 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
             0, 1, self.image, [TrenchTarget("cell-1", POINT, neighbor)],
             labels, pose_override=self.pose,
         )
-        self.assertEqual(update.reasons, ("cell_identity",))
-        np.testing.assert_allclose(update.points_yx[0], POINT)
+        self.assertEqual(update.reasons, ("on_cell_fallback",))
+        self.assertEqual(update.results[0].identity_reason, "cell_identity")
+        self.assertLessEqual(np.linalg.norm(update.points_yx[0] - POINT), 35)
+        self.assertEqual(labels[tuple(np.floor(update.points_yx[0]).astype(int))], 77)
         self.assertIs(tracker._positions[0].targets["cell-1"], trusted)
 
     def test_rejected_update_keeps_exact_previous_aim_despite_registered_drift(self):
@@ -366,7 +411,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
 
     def test_cell_identity_overlap_accounts_for_device_rotation_and_translation(self):
         tracker, _ = self.initialize()
-        pose = TrenchPose(angle_deg=5, shift_yx=(0, 70))
+        pose = TrenchPose(angle_deg=5, shift_yx=(0, 5))
         center = pose.apply(POINT, SHAPE) + (0, 3)
         mask = cell_mask(center)
         with patch(
@@ -384,7 +429,7 @@ class TrenchConstraintTrackerTests(unittest.TestCase):
     def test_missing_proposed_cell_holds_and_recovers_after_label_renumbering(self):
         tracker, _ = self.initialize()
         trusted = tracker._positions[0].targets["cell-1"]
-        labels = cell_mask(POINT + (0, 35)).astype(np.uint16)
+        labels = cell_mask(POINT + (0, 60)).astype(np.uint16)
         update = tracker.update(
             0, 1, self.image, [self.target], labels,
             pose_override=self.pose,
@@ -584,7 +629,7 @@ class AutomatedSelectionTrenchFilterTests(unittest.TestCase):
     def test_closed_tip_component_is_removed_but_deeper_cell_survives(self):
         labels = np.zeros((256, 336), dtype=np.uint16)
         _, tip, inward, _ = trench_axis(self.pose)
-        cap_center = np.rint((tip + inward * 20) / 4).astype(int)
+        cap_center = np.rint((tip + inward * 5) / 4).astype(int)
         cell_center = np.rint((tip + inward * 70) / 4).astype(int)
         rows, columns = disk(cap_center, 3, shape=labels.shape)
         labels[rows, columns] = 9
@@ -607,7 +652,7 @@ class AutomatedSelectionTrenchFilterTests(unittest.TestCase):
     def test_attached_tip_nose_is_clipped_before_center_is_calculated(self):
         labels = np.zeros((256, 336), dtype=np.uint16)
         _, tip, inward, tip_length = trench_axis(self.pose)
-        nose = np.rint((tip + inward * 10) / 4).astype(int)
+        nose = np.rint((tip + inward * 3) / 4).astype(int)
         cell_center = np.rint((tip + inward * 65) / 4).astype(int)
         rows, columns = line(*nose, *cell_center)
         labels[rows, columns] = 5
@@ -626,7 +671,7 @@ class AutomatedSelectionTrenchFilterTests(unittest.TestCase):
         filtered_pixels = np.argwhere(kept) * 4
         filtered_depths = (filtered_pixels - tip) @ inward
         filtered_center = filtered_pixels.mean(axis=0)
-        self.assertGreaterEqual(filtered_depths.min(), 2.0 * tip_length - 4)
+        self.assertGreaterEqual(filtered_depths.min(), 0.5 * tip_length - 4)
         self.assertGreater(
             (filtered_center - tip) @ inward,
             (raw_center - tip) @ inward,

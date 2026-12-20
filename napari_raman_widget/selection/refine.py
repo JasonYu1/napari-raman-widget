@@ -8,12 +8,22 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from scipy.ndimage import center_of_mass
-from skimage.transform import rescale, resize
+from scipy.optimize import linear_sum_assignment
+from skimage.transform import resize
 from tqdm.auto import tqdm
 
+from napari_raman_widget.cellpose_segmentation import (
+    DEFAULT_CELLPOSE_CELLPROB_THRESHOLD,
+    DEFAULT_CELLPOSE_DIAMETER_PX,
+    segment_cellpose_region,
+)
+from napari_raman_widget.circularity_merge import merge_cellpose_labels
+from napari_raman_widget.selection.bud_masks import native_label_centers, native_owner, segment_bud_selection
 from napari_raman_widget.trench_tracking import (
+    DEFAULT_TRENCH_CONFIG,
+    TrenchTrackingConfig,
     filter_labels_to_trenches,
+    geometry_with_bud_outlines,
     registered_trench_geometry,
 )
 
@@ -27,10 +37,16 @@ class _ReusableCellposeSegmenter:
     """Match ``segment_single_img`` while reusing one loaded model."""
 
     def __init__(self, cellpose_model: str) -> None:
-        from cellpose.models import Cellpose
-
         self.cellpose_model = str(cellpose_model)
-        self.model = Cellpose(model_type=self.cellpose_model, gpu=False)
+        self._model = None
+
+    @property
+    def model(self):
+        if self._model is None:
+            from cellpose.models import Cellpose
+
+            self._model = Cellpose(model_type=self.cellpose_model, gpu=False)
+        return self._model
 
     def __call__(
         self,
@@ -40,6 +56,8 @@ class _ReusableCellposeSegmenter:
         crop: bool = True,
         circle_center: tuple[float, float] | None = None,
         circle_radius: float = 100,
+        diameter_px: float = 50.0,
+        cellprob_threshold: float = -2.0,
         **_: Any,
     ) -> np.ndarray:
         image = np.asarray(image)
@@ -53,23 +71,13 @@ class _ReusableCellposeSegmenter:
             image = image.copy()
             image[~inside] = image.min()
 
-        scaled = rescale(image, 1 / scale, anti_aliasing=True)
-        value_range = float(scaled.max() - scaled.min())
-        if value_range > 0:
-            scaled = (scaled - scaled.min()) / value_range
-        else:
-            scaled = np.zeros_like(scaled, dtype=float)
-
-        masks, _, _ = self.model.cp.eval(
-            scaled,
-            batch_size=1024,
-            channels=[[0, 0]],
-            diameter=50 / scale,
-            flow_threshold=0.6,
-            cellprob_threshold=-2,
-            normalize=False,
+        return segment_cellpose_region(
+            image,
+            self.model,
+            scale=scale,
+            diameter_px=diameter_px,
+            cellprob_threshold=cellprob_threshold,
         )
-        return np.asarray(masks)
 
 
 _CELLPOSE_SEGMENTERS: dict[str, _ReusableCellposeSegmenter] = {}
@@ -91,6 +99,7 @@ def refine_points_to_label_centers(
     label_mask: np.ndarray,
     *,
     max_distance: float = 80.0,
+    exclusive: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Snap points to the center of their cell, or a nearby cell.
 
@@ -114,31 +123,39 @@ def refine_points_to_label_centers(
     if max_distance < 0:
         raise ValueError("max_distance cannot be negative")
 
-    label_values = np.unique(mask)
-    label_values = label_values[label_values != 0]
-    if len(label_values) == 0:
+    aims = native_label_centers(mask)
+    if not aims:
         return points.copy(), np.zeros(len(points), dtype=bool)
-
-    centers = np.asarray(
-        [
-            center_of_mass(
-                np.ones_like(mask, dtype=float),
-                labels=mask,
-                index=label_value,
-            )
-            for label_value in label_values
-        ],
-        dtype=float,
-    )
-    finite = np.isfinite(centers).all(axis=1)
-    label_values = label_values[finite]
-    centers = centers[finite]
-    if len(centers) == 0:
-        return points.copy(), np.zeros(len(points), dtype=bool)
+    label_values = np.asarray(list(aims))
+    centers = np.asarray(list(aims.values()))
 
     refined = points.copy()
     matched = np.zeros(len(points), dtype=bool)
     height, width = mask.shape
+    if exclusive:
+        # Directly marked cells remain reserved, including a cell with
+        # duplicate manual marks. Only unmarked cells can recover a lost aim.
+        dimensions = np.asarray(mask.shape[::-1])
+        pixels = np.floor((points / dimensions) * dimensions).astype(int)
+        inside = np.all((pixels >= 0) & (pixels < mask.shape), axis=1)
+        owners = np.zeros(len(points), dtype=mask.dtype)
+        owners[inside] = mask[tuple(pixels[inside].T)]
+        for i in np.flatnonzero(owners):
+            if np.count_nonzero(owners == owners[i]) == 1:
+                refined[i], matched[i] = aims[int(owners[i])], True
+        rows = np.flatnonzero(owners == 0)
+        available = centers[~np.isin(label_values, owners)]
+        if len(rows) and len(available):
+            distances = np.linalg.norm(points[rows, None] - available, axis=2)
+            valid = np.isfinite(distances) & (distances <= max_distance)
+            if valid.any():
+                # One additional reachable cell takes priority over distance.
+                held = (1 + np.max(distances[valid])) * (1 + len(rows))
+                costs = np.column_stack((np.where(valid, distances, np.inf), np.full((len(rows), len(rows)), held)))
+                for i, j in zip(*linear_sum_assignment(costs)):
+                    if j < len(available):
+                        refined[rows[i]], matched[rows[i]] = available[j], True
+        return refined, matched
 
     for point_index, point_yx in enumerate(points):
         pixel_yx = np.rint(point_yx).astype(int)
@@ -172,9 +189,10 @@ def _acquire_mask(
     cellpose_model: str,
     segmentation_scale: int,
     cellpose_upsample: int,
-    segmenter: Callable[..., np.ndarray],
+    segmenter: Callable[..., np.ndarray] | None,
     pillar_shape_filter: Any | None = None,
     constrain_trenches: bool = False,
+    trench_tracking_config: TrenchTrackingConfig = DEFAULT_TRENCH_CONFIG,
 ) -> np.ndarray:
     core.snapImage()
     core.waitForSystem()
@@ -195,7 +213,7 @@ def _acquire_mask(
 
     trench_geometry = None
     if constrain_trenches:
-        trench_geometry = registered_trench_geometry(image)
+        trench_geometry = registered_trench_geometry(image, config=trench_tracking_config)
         if not trench_geometry.geometry_valid:
             raise RuntimeError(
                 "Learned trench geometry was not recognized during "
@@ -206,25 +224,23 @@ def _acquire_mask(
             raise RuntimeError(
                 "Learned trench geometry contains no safe refinement pixels"
             )
-        # Trench mode replaces the circular ROI.  Keep the registered trench
-        # pixels unchanged and neutralize walls/gaps before Cellpose.
-        segment_image = image.astype(np.float32, copy=True)
-        segment_image[~safe_union] = float(np.median(image[safe_union]))
-        factor = max(1, int(cellpose_upsample))
-        enlarged = np.repeat(
-            np.repeat(segment_image, factor, axis=0),
-            factor,
-            axis=1,
-        )
-        enlarged_mask = scaled_segmenter(
-            enlarged,
-            cellpose_model=cellpose_model,
-            crop=False,
-            circle_center=None,
-            circle_radius=np.inf,
-        )
-        restored = enlarged_mask[::factor, ::factor]
-        restored = restored[: image.shape[0], : image.shape[1]]
+        if segmenter is None:
+            restored = segment_bud_selection(image, trench_geometry, config=trench_tracking_config)
+            trench_geometry = geometry_with_bud_outlines(trench_geometry, restored)
+            safe_union = trench_geometry.safe_union
+        else:
+            # Preserve the existing custom-segmenter contract.
+            segment_image = image.astype(np.float32, copy=True)
+            segment_image[~safe_union] = float(np.median(image[safe_union]))
+            factor = max(1, int(cellpose_upsample))
+            enlarged = np.repeat(np.repeat(segment_image, factor, axis=0), factor, axis=1)
+            enlarged_mask = scaled_segmenter(
+                enlarged, cellpose_model=cellpose_model, crop=False,
+                circle_center=None, circle_radius=np.inf,
+                diameter_px=DEFAULT_CELLPOSE_DIAMETER_PX * factor,
+                cellprob_threshold=DEFAULT_CELLPOSE_CELLPROB_THRESHOLD,
+            )
+            restored = enlarged_mask[::factor, ::factor][:image.shape[0], :image.shape[1]]
     else:
         # ``segment_single_img`` only masks the outside of its circle; it still
         # sends the entire camera frame through Cellpose. Crop the actual array
@@ -262,17 +278,25 @@ def _acquire_mask(
         )
         restored = shape_result.filtered_labels
     if constrain_trenches:
+        restored = np.where(safe_union, restored, 0)
+        if segmenter is not None:
+            restored = merge_cellpose_labels(restored, allowed_mask=safe_union)
         trench_result = filter_labels_to_trenches(
             image,
             restored,
+            config=trench_tracking_config,
             pose_override=trench_geometry.pose,
+            geometry=trench_geometry,
         )
         if not trench_result.geometry_valid:
             raise RuntimeError(
                 "Learned trench geometry was not recognized during "
                 f"refinement (score={trench_result.geometry_score:.3f})"
             )
-        restored = trench_result.filtered_labels
+        # Clipping can split an outline. Bud gives each physical detection
+        # one native ID, which is the unit of exclusive Raman ownership.
+        restored = (np.where(trench_result.filtered_labels, restored, 0)
+                    if segmenter is None else trench_result.filtered_labels)
     return restored
 
 
@@ -296,6 +320,7 @@ def refine_cell_source_points(
     suppress_pillars: bool = False,
     pillar_shape_filter: Any | None = None,
     constrain_trenches: bool = False,
+    trench_tracking_config: TrenchTrackingConfig = DEFAULT_TRENCH_CONFIG,
 ) -> dict[str, int]:
     """Acquire each selected FOV and refine its cell-layer points in place.
 
@@ -306,7 +331,7 @@ def refine_cell_source_points(
     if int(segmentation_scale) < 1:
         raise ValueError("segmentation_scale must be at least one")
 
-    if segmenter is None:
+    if segmenter is None and not constrain_trenches:
         segmenter = _reusable_cellpose_segmenter(cellpose_model)
     if pillar_shape_filter is None and suppress_pillars:
         from napari_raman_widget.engine_compat import make_pillar_shape_filter
@@ -392,6 +417,7 @@ def refine_cell_source_points(
                     segmenter=segmenter,
                     pillar_shape_filter=pillar_shape_filter,
                     constrain_trenches=constrain_trenches,
+                    trench_tracking_config=trench_tracking_config,
                 )
 
             rows = np.flatnonzero(position_indices == position_index)
@@ -399,6 +425,7 @@ def refine_cell_source_points(
                 updated[rows, -2:],
                 masks_by_xy[stage_xy],
                 max_distance=max_distance,
+                exclusive=constrain_trenches,
             )
             if point_refiner is not None and np.any(matched):
                 safe_refined = np.asarray(refined[matched], dtype=float).copy()
@@ -413,25 +440,8 @@ def refine_cell_source_points(
                     for index, (safe_point, candidate) in enumerate(
                         zip(safe_refined, extra_refined, strict=True)
                     ):
-                        safe_pixel = np.rint(safe_point).astype(int)
-                        candidate_pixel = np.rint(candidate).astype(int)
-                        safe_inside = (
-                            0 <= safe_pixel[0] < mask.shape[0]
-                            and 0 <= safe_pixel[1] < mask.shape[1]
-                        )
-                        candidate_inside = (
-                            0 <= candidate_pixel[0] < mask.shape[0]
-                            and 0 <= candidate_pixel[1] < mask.shape[1]
-                        )
-                        safe_label = (
-                            int(mask[tuple(safe_pixel)]) if safe_inside else 0
-                        )
-                        candidate_label = (
-                            int(mask[tuple(candidate_pixel)])
-                            if candidate_inside
-                            else 0
-                        )
-                        if safe_label == 0 or candidate_label != safe_label:
+                        safe_label = native_owner(mask, safe_point)
+                        if not safe_label or native_owner(mask, candidate) != safe_label:
                             extra_refined[index] = safe_point
                 refined[matched] = extra_refined
             updated[rows, -2:] = refined

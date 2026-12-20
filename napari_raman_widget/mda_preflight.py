@@ -13,6 +13,7 @@ from qtpy.QtWidgets import (
     QDialog, QDialogButtonBox, QLabel, QTextBrowser, QVBoxLayout,
 )
 
+from .microfluidics_ui import trench_mda_config_from_widget
 from .position_specs import resolve_position_specs
 
 
@@ -226,6 +227,11 @@ def build_mda_review(owner, *, demo=False):
                     f"{autofocus_rejection:g} µm (after the first time point)",
                 )
             )
+        if str(af_choice).lower() == "laser":
+            laser_exposure = float(owner.mda_laser_af_exposure_input.value())
+            if not math.isfinite(laser_exposure) or laser_exposure <= 0:
+                raise ValueError("Laser autofocus exposure must be finite and positive.")
+            rows.append(("Laser autofocus exposure", f"{laser_exposure:g} ms per camera frame"))
         rows.append(("Imaging positions", f"{len(set(imgp))} of {positions}"))
         if autofocus and not afp:
             warnings.append("Autofocus is enabled but no autofocus positions are selected.")
@@ -243,14 +249,23 @@ def build_mda_review(owner, *, demo=False):
             ))
         except (TypeError, ValueError) as error:
             errors.append(str(error))
+        trench_tracking = getattr(owner, "mda_constrain_trenches_check", None)
+        if trench_tracking is not None and trench_tracking.isChecked():
+            try:
+                pitch = trench_mda_config_from_widget(owner).pitch_px
+                rows.append(("Trench pitch", f"{pitch:g} px (full-resolution)"))
+            except (TypeError, ValueError) as error:
+                errors.append(str(error))
     rows.append(("Refocus / segment cadence", f"Every {owner.mda_refocus_input.value()} time point(s)"))
 
     exposure = float(owner.mda_exp_input.value())
     loops = int(owner.mda_loops_input.value())
     interval = float(owner.mda_interval_input.value())
+    raman_interval = int(owner.mda_raman_interval_input.value())
     rows.extend([
         ("Time points", f"{loops:,}"),
         ("Interval", f"{interval:g} s (start-to-start)"),
+        ("Cell Raman cadence", f"Every {raman_interval} time point(s), starting at t=0"),
         ("Raman exposure", f"{exposure:g} ms per {'integrated collection' if batch else 'pattern point'}"),
         ("Raman glass offset", f"{owner.mda_raman_off_input.value():g} µm"),
     ])
@@ -269,14 +284,22 @@ def build_mda_review(owner, *, demo=False):
         rows.append(("Raman Z planes", f"{len(set(rz))}; indices: {', '.join(map(str, sorted(set(rz))))}"))
         if len(set(rz)) != len(rz):
             warnings.append("Repeated Raman Z indices select the same plane, not repeat exposures.")
-        count = collections * len(set(rz)) * loops
+        if raman_interval < 1:
+            raise ValueError("Cell Raman cadence must be at least one time point.")
+        raman_visits = len(range(0, loops, raman_interval))
+        count = collections * len(set(rz)) * raman_visits
         rows.append(("Planned cell Raman collections", f"{count:,} (current targets only)"))
         per_loop = collections * len(set(rz)) * exposure / 1000
         if cells and loops > 0 and math.isfinite(per_loop) and per_loop > 0 and math.isfinite(interval) and interval >= 0:
-            minimum = (loops - 1) * max(interval, per_loop) + per_loop
+            # Each Raman visit starts when its scheduled time and the previous
+            # visit's exposures have both elapsed. All time points still occur.
+            visit_spacing = max(raman_interval * interval, per_loop)
+            raman_finish = (raman_visits - 1) * visit_spacing + per_loop
+            minimum = max((loops - 1) * interval, raman_finish)
             rows.append(("Estimated minimum duration", f"At least {_duration(minimum)}"))
             if loops > 1 and interval > 0 and per_loop > interval:
-                warnings.append("Raman exposures alone exceed the requested interval; the acquisition will run behind schedule.")
+                warnings.append("Raman exposures exceed the requested interval on collection "
+                                "time points. The following time point will start behind schedule.")
     except ValueError as error:
         errors.append(str(error))
     if minimum is None:

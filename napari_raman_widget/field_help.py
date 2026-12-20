@@ -313,8 +313,7 @@ HELP = {
         "is later generated."
     ),
     "sel_cellpose_combo": (
-        "Segmentation model used to identify candidate cells (defaults to "
-        "cyto2 if available)."
+        "Model used for ordinary cell selection. Learned trenches use the bundled Bud model."
     ),
     "sel_suppress_pillars_check": (
         "Run Cellpose normally, then remove labels whose rotated mask fits "
@@ -352,7 +351,9 @@ HELP = {
     "mda_afp_input": (
         "A single positive integer N autofocuses every Nth position starting "
         "at 0. A comma-separated value such as 0,2,5 uses exactly those "
-        "zero-based indices. Blank or 'None' uses the selection."
+        "zero-based indices. Other positions reuse the preceding autofocus "
+        "position's latest accepted Z at each time point. "
+        "Blank or 'None' uses the selection."
     ),
     "mda_imgp_input": (
         "A single positive integer N images every Nth position starting at 0. "
@@ -368,6 +369,11 @@ HELP = {
         "allowed. Non-finite results always restore the previous Z."
     ),
     "mda_search_pts_input": "Coarse autofocus sample count.",
+    "mda_laser_af_exposure_input": (
+        "Camera exposure for each laser autofocus image during the coarse and fine "
+        "Z scans, in milliseconds. Default 0.1 ms. Cell Raman spectra use the "
+        "separate exposure per cell setting."
+    ),
     "mda_fine_range_input": (
         "Fine autofocus half-range (+/- um). Shown only for laser autofocus."
     ),
@@ -377,9 +383,10 @@ HELP = {
     ),
     "mda_max_move_input": (
         "Maximum accepted tracking movement per update in full-resolution "
-        "image pixels (default 45). Applies to regular, pillar, and trench "
-        "tracking. Larger jumps are rejected; trench mode measures movement "
-        "after correcting for registered device drift."
+        "image pixels (default 35). Applies to regular, pillar, and trench "
+        "tracking. Trench aims also have a hard 35-pixel camera limit. "
+        "Trench matches are ranked by brightfield correlation minus 0.0005 times "
+        "squared displacement from the registered prediction."
     ),
     "mda_auto_add_cells_check": (
         "After each tracking refresh after the first time point, add one "
@@ -392,14 +399,22 @@ HELP = {
     ),
     "mda_constrain_trenches_check": (
         "Segment and track only the learned trench containing or nearest "
-        "the selection circle's center. Use its full safe interior without "
-        "circular clipping, excluding the first 2 flat-tip lengths. "
-        "Follow the selected cell's brightfield appearance with a reverse "
-        "match check, then aim at that Cellpose mask's center of mass without "
-        "watershed. The final center must stay inside that cell and safe trench "
-        "and satisfy the maximum tracking movement. "
-        "Missing masks or ambiguous updates hold the exact previous aim. If all selected "
-        "targets miss the masks, collect Raman at their previous positions."
+        "the selection circle's center in the first frame. Keep that trench "
+        "as the device drifts, sharing its alignment between segmentation "
+        "and tracking. Use its full safe interior without "
+        "circular clipping, excluding half a flat-tip length inward from the tip. "
+        "Cell masks can reach 28 camera pixels farther toward the opening. "
+        "A cell that crosses this boundary keeps its observed contour. "
+        "The bundled Bud Cellpose model segments the straightened brightfield trench "
+        "at native resolution. Motion-only btrack, cell image features and neighboring "
+        "cell movements help maintain identity. The tracker checks group motion in both "
+        "directions. A cell linked by its two flanking neighbors is marked yellow. "
+        "Each cell can receive one Raman point "
+        "and must retain at least 50% of its previous area. Automatic moves stay within "
+        "35 camera pixels or the smaller configured limit. Yellow marks an uncertain "
+        "on-cell landing or a hold at the previous aim. Raman flags these spectra as uncertain. "
+        "Drag a point to correct its aim. Manual drags and "
+        "tracking decisions are saved in the run's aiming/tracking.log."
     ),
     "mda_seg_ch_combo": "Micro-Manager channel used for segmentation.",
     "mda_seg_scale_input": (
@@ -410,8 +425,8 @@ HELP = {
     ),
     "mda_seg_crop_combo": (
         "Whether segmentation is cropped to the circular mask region. "
-        "Ignored in trench mode: one trench-shaped input nearest the "
-        "selection circle's center replaces the circular crop."
+        "Ignored in trench mode: the trench initially nearest the "
+        "selection circle's center follows device drift and replaces the circular crop."
     ),
     "mda_track_cfg_input": "Particle-tracking configuration file (.json).",
     "mda_exp_input": (
@@ -421,8 +436,13 @@ HELP = {
     "mda_loops_input": "Number of temporal repetitions (time points).",
     "mda_interval_input": "Requested interval between time points (s).",
     "mda_refocus_input": (
-        "Cadence in time points for focus and tracking updates; 1 = every "
-        "time point."
+        "Run enabled autofocus and aim tracking at time point 0 and every N "
+        "time points after that, including time points between Raman collections."
+    ),
+    "mda_raman_interval_input": (
+        "Collect target spectra at time point 0 and every N time points after that. "
+        "For example, 3 collects at 0, 3, 6, and so on. Autofocus and tracking "
+        "follow the separate refocus and segment interval."
     ),
     "mda_zrel_input": (
         "Relative Z planes (comma-separated um) that replace the sequence Z "

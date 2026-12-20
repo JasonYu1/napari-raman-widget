@@ -75,10 +75,10 @@ class MdaPreflightTests(unittest.TestCase):
         values = dict(
             mda_dir_input=str(self.root / "new-run"), sel_batch_combo="False",
             sel_af_combo="None", mda_afp_input="", mda_imgp_input="",
-            mda_af_reject_input=5.5,
+            mda_af_reject_input=5.5, mda_laser_af_exposure_input=.1,
             mda_max_move_input=45.0,
             mda_seg_track_check=False, mda_auto_add_cells_check=False,
-            mda_refocus_input=1, mda_exp_input=1000, mda_loops_input=3,
+            mda_refocus_input=1, mda_raman_interval_input=1, mda_exp_input=1000, mda_loops_input=3,
             mda_interval_input=60, mda_raman_off_input=5,
             mda_zrel_input="0, 4, 8", mda_rz_input="0, 2",
         )
@@ -99,6 +99,7 @@ class MdaPreflightTests(unittest.TestCase):
         # 3 anchors * 4 points * 2 Raman planes * 1 s = 24 s per loop.
         self.assertEqual(review.minimum_seconds, 144)
         self.assertIn("laser, 2 positions", rows["Autofocus"])
+        self.assertEqual(rows["Laser autofocus exposure"], "0.1 ms per camera frame")
         self.assertEqual(
             rows["Maximum autofocus Z jump"],
             "5.5 µm (after the first time point)",
@@ -113,8 +114,33 @@ class MdaPreflightTests(unittest.TestCase):
         self.assertIn("18", dict(review.rows)["Planned cell Raman collections"])
         self.assertEqual(review.minimum_seconds, 126)
 
+    def test_review_shows_the_pitch_only_for_active_trench_tracking(self):
+        self.owner.mda_constrain_trenches_check = Control(True)
+        self.owner.trench_pitch_input = Control(95.0)
+        self.assertNotIn("Trench pitch", dict(self.review().rows))
+        self.owner.mda_seg_track_check.data = True
+        self.assertEqual(dict(self.review().rows)["Trench pitch"], "95 px (full-resolution)")
+        self.owner.trench_pitch_input.data = 92.5
+        self.assertEqual(dict(self.review().rows)["Trench pitch"], "92.5 px (full-resolution)")
+
     def test_single_timepoint_does_not_add_interval(self):
         self.owner.mda_loops_input.data = 1
+        self.assertEqual(self.review().minimum_seconds, 24)
+
+    def test_sparse_raman_counts_only_scheduled_visits_and_keeps_full_time_series(self):
+        self.owner.mda_raman_interval_input.data = 3
+        self.owner.mda_refocus_input.data = 2
+        self.owner.mda_loops_input.data = 5
+        review = self.review()
+        self.assertEqual(review.errors, ())
+        rows = dict(review.rows)
+        self.assertIn("48", rows["Planned cell Raman collections"])
+        self.assertIn("t=0", rows["Cell Raman cadence"])
+        # Collect at t=0 and 3. Imaging continues to t=4 at 240 seconds.
+        self.assertEqual(review.minimum_seconds, 240)
+        self.owner.mda_interval_input.data = 0
+        self.assertEqual(self.review().minimum_seconds, 48)
+        self.owner.mda_raman_interval_input.data = 10
         self.assertEqual(self.review().minimum_seconds, 24)
 
     def test_short_and_zero_intervals_use_exposure_floor(self):
@@ -159,6 +185,17 @@ class MdaPreflightTests(unittest.TestCase):
                     "Maximum autofocus Z jump",
                     self.review().errors[0],
                 )
+
+    def test_exposure_review_applies_only_to_laser_autofocus(self):
+        for value in (0, -1, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                self.owner.mda_laser_af_exposure_input.data = value
+                self.assertIn("Laser autofocus exposure", self.review().errors[0])
+        for method in ("None", "image"):
+            self.owner.selection_results["autofocus_object"] = method
+            review = self.review()
+            self.assertFalse(review.errors)
+            self.assertNotIn("Laser autofocus exposure", dict(review.rows))
 
     def test_minimum_exposure_and_invalid_position_overrides(self):
         self.owner.mda_exp_input.data = 20
@@ -315,7 +352,8 @@ class MdaPreflightTests(unittest.TestCase):
     def test_accepted_review_reaches_existing_run_path_and_logs_summary(self):
         package = Path(__file__).resolve().parents[1] / "napari_raman_widget"
         owner = self.owner
-        values = dict(sel_sqsize_input=3, sel_sqn_input=2,
+        values = dict(sel_sqsize_input=3, sel_sqn_input=2, mda_raman_interval_input=3,
+                      mda_laser_af_exposure_input=.037,
                       mda_suppress_pillars_check=False, mda_af_range_input=6,
                       mda_af_reject_input=5.5,
                       mda_constrain_trenches_check=False,
@@ -387,6 +425,11 @@ class MdaPreflightTests(unittest.TestCase):
                     5.5,
                 )
                 self.assertEqual(setup.call_args.kwargs["total_exposure"], 4000)
+                self.assertEqual(engine_type.call_args.kwargs["raman_interval_timepoints"], 3)
+                self.assertEqual(engine_type.call_args.kwargs["laser_autofocus_exposure_ms"], .037)
+                self.assertEqual(final_seq.metadata["raman"]["laser_autofocus_exposure_ms"], .037)
+                self.assertEqual(final_seq.metadata["raman"]["raman_interval_timepoints"], 3)
+                self.assertEqual(final_seq.metadata["raman"]["refocus_every"], 1)
                 self.assertEqual(
                     engine_type.call_args.kwargs["maximum_tracking_movement_px"],
                     27.5,

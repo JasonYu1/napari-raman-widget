@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +74,49 @@ class _FakeCore:
 
 
 class SelectionRefineTests(unittest.TestCase):
+    def test_hollow_bud_gets_an_interior_aim_in_selection_and_refinement(self):
+        from napari_raman_widget.selection.bud_masks import most_centered_native_aims, native_owner
+
+        y, x = np.ogrid[:80, :100]
+        squared = (y - 40) ** 2 + (x - 50) ** 2
+        labels = ((squared <= 21 ** 2) & (squared > 1)).astype(np.uint16)
+        self.assertEqual(labels[40, 50], 0)
+        selected = most_centered_native_aims(labels, N=1, center=(40, 50), radius=50, exclusion_mask=None)
+        refined, matched = refine_points_to_label_centers([[40., 60.]], labels)
+        self.assertTrue(matched[0])
+        self.assertEqual(native_owner(labels, selected[0]), 1)
+        np.testing.assert_array_equal(refined, selected)
+
+    def test_native_owner_matches_normalized_hardware_pixel(self):
+        from napari_raman_widget.selection.bud_masks import native_owner
+
+        labels = np.zeros((300, 1344), np.uint16)
+        labels[204:, 11:] = 8
+        # The normalized Y coordinate for 204 rounds back to just below 204.
+        self.assertEqual(native_owner(labels, (204., 20.)), 0)
+        self.assertEqual(native_owner(labels, (204.125, 20.)), 8)
+
+    def test_trench_refinement_reserves_existing_raman_cells(self):
+        mask = np.zeros((80, 100), np.uint16)
+        mask[20:40, 20:40] = 1
+        mask[20:40, 62:82] = 2
+        points, matched = refine_points_to_label_centers(
+            [[30., 42.], [30., 32.]], mask, max_distance=60, exclusive=True)
+        self.assertTrue(matched.all())
+        np.testing.assert_allclose(points, [[29.5, 71.5], [29.5, 29.5]])
+
+    def test_one_source_bud_cannot_yield_two_automatic_marks_after_clipping(self):
+        from napari_raman_widget.selection.bud_masks import most_centered_native_aims
+
+        fragments = np.zeros((60, 100), np.uint16)
+        fragments[15:40, 15:35] = 1
+        fragments[15:40, 50:70] = 2
+        source = np.where(fragments, 7, 0)
+        picked = most_centered_native_aims(fragments, N=2, center=(26., 23.), radius=90,
+                                           exclusion_mask=None, source_labels=source)
+        self.assertEqual(len(picked), 1)
+        np.testing.assert_allclose(picked[0], [27., 24.5])
+
     def test_refinement_sends_only_the_circle_roi_to_segmenter(self) -> None:
         source = _FakeSource(
             np.array([[0, 0, 0, 0, 50, 50]], dtype=float)
@@ -220,6 +264,7 @@ class SelectionRefineTests(unittest.TestCase):
         self.assertEqual(result["moved"], 0)
 
     def test_trench_refinement_rejects_extra_move_outside_safe_label(self) -> None:
+        config = replace(_REFINE.DEFAULT_TRENCH_CONFIG, pitch_px=93.0)
         source = _FakeSource(
             np.array([[0, 0, 0, 0, 5, 5]], dtype=float)
         )
@@ -250,7 +295,7 @@ class SelectionRefineTests(unittest.TestCase):
             _REFINE,
             "registered_trench_geometry",
             return_value=geometry,
-        ), patch.object(
+        ) as register, patch.object(
             _REFINE,
             "filter_labels_to_trenches",
             return_value=trench_result,
@@ -266,12 +311,15 @@ class SelectionRefineTests(unittest.TestCase):
                 segmenter=segmenter,
                 point_refiner=lambda points: np.zeros_like(points),
                 constrain_trenches=True,
+                trench_tracking_config=config,
                 show_progress=False,
             )
 
         np.testing.assert_allclose(source._points.data[0, -2:], [6, 6])
         self.assertEqual(result["matched"], 1)
         self.assertEqual(result["moved"], 1)
+        self.assertIs(register.call_args.kwargs["config"], config)
+        self.assertIs(trench_filter.call_args.kwargs["config"], config)
         np.testing.assert_array_equal(
             trench_filter.call_args.args[0],
             np.zeros(core.image_shape, dtype=np.uint16),
@@ -360,6 +408,8 @@ class SelectionRefineTests(unittest.TestCase):
         self.assertFalse(received["kwargs"]["crop"])
         self.assertIsNone(received["kwargs"]["circle_center"])
         self.assertTrue(np.isinf(received["kwargs"]["circle_radius"]))
+        self.assertEqual(received["kwargs"]["diameter_px"], 120.0)
+        self.assertEqual(received["kwargs"]["cellprob_threshold"], 0.0)
         self.assertEqual(result["matched"], 1)
         self.assertEqual(
             trench_filter.call_args.kwargs["pose_override"],

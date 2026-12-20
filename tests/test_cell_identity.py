@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy import ndimage as ndi
 
-from napari_raman_widget.cell_identity import CellMatch, cell_reference, match_cell
+from napari_raman_widget.cell_identity import CellMatch, cell_reference, match_cell, rank_pattern_scores
 from napari_raman_widget.trench_tracking import (
     DEFAULT_TRENCH_CONFIG, TrenchConstraintTracker, TrenchPose, TrenchTarget,
 )
@@ -23,6 +23,39 @@ def textured_cell(shape, point, seed=1):
 
 
 class CellIdentityTests(unittest.TestCase):
+    def test_distance_weight_selects_near_match_and_keeps_raw_scores_on_the_right_cells(self):
+        center = np.array([120, 150])
+        original = np.zeros((260, 330), np.float32)
+        current = np.zeros_like(original)
+        rng = np.random.default_rng(27)
+        pattern = ndi.gaussian_filter(rng.normal(size=(17, 17)), .8)
+        noise = ndi.gaussian_filter(rng.normal(size=(17, 17)), .8)
+        def stamp(image, dx, values):
+            y, x = center + [0, dx]
+            image[y-8:y+9, x-8:x+9] = values
+        stamp(original, 0, pattern)
+        stamp(current, -12, pattern + .35 * noise)
+        stamp(current, 34, pattern)
+        match = match_cell(cell_reference(original, center, 35), current, center, 35)
+        self.assertTrue(match.accepted, match)
+        np.testing.assert_array_equal(match.point_yx, center + [0, -12])
+        self.assertGreater(match.margin, .025)
+        labels = np.zeros(original.shape, np.uint8)
+        labels[tuple(center + [0, -12])] = 1
+        labels[tuple(center + [0, 34])] = 2
+        scores = match.scores_by_cell(labels, original.shape, match.point_yx, center, 35)
+        self.assertAlmostEqual(scores[1], match.score)
+        self.assertAlmostEqual(scores[2], match.scores[35, 35+34])
+        self.assertGreater(scores[2], scores[1])
+
+    def test_quadratic_penalty_uses_camera_pixels_and_includes_the_exact_limit(self):
+        scores = rank_pattern_scores(
+            np.array([.52, .80, .90, 1., np.nan]),
+            np.array([0., 3., 21., 21., 0.]),
+            np.array([0., 4., 28., 28.001, 0.]), 35,
+        )
+        np.testing.assert_allclose(scores, [.52, .7875, .2875, -np.inf, -np.inf])
+
     def test_translated_cell_is_found_despite_brightness_change_and_neighbor(self):
         point = np.asarray((150.25, 200.1))
         original = textured_cell((320, 420), point)
@@ -72,7 +105,9 @@ class CellIdentityTests(unittest.TestCase):
         point = np.asarray((468., 900.))
         shape = (1024, 1344)
         original = textured_cell(shape, point)
-        tracker = TrenchConstraintTracker()
+        # Use a wide BF search and an asymmetric outline whose center is
+        # reachable from the previous camera aim.
+        tracker = TrenchConstraintTracker(replace(DEFAULT_TRENCH_CONFIG, maximum_step_px=45))
         yy, xx = np.indices(shape)
         original_mask = (yy-point[0])**2 + (xx-point[1])**2 < 18**2
         with patch('napari_raman_widget.trench_tracking._cell_watershed') as watershed:
@@ -80,12 +115,12 @@ class CellIdentityTests(unittest.TestCase):
                 original_mask.astype(np.uint16), pose_override=TrenchPose())
         watershed.assert_not_called()
         self.assertTrue(first.accepted[0], first.reasons)
-        shifted = point + (0, 30)
+        shifted = point + (0, 16)
         current = textured_cell(shape, shifted)
-        # Ignore an upstream proposal on a neighbor. BF identifies the mask;
-        # its asymmetric outline then centers the aim, not the identity anchor.
+        # Ignore an upstream proposal on a neighbor. Motion-aligned prior-mask
+        # overlap identifies the cell; its outline centers only the aim.
         merged = np.zeros(shape, dtype=np.uint16)
-        merged[450:488, 905:970] = 77
+        merged[455:483, 891:956] = 77
         with patch('napari_raman_widget.trench_tracking._cell_watershed') as watershed:
             result = tracker.update(0, 1, current,
                 [TrenchTarget('a', point, point + (0, -35))], merged,
@@ -100,7 +135,7 @@ class CellIdentityTests(unittest.TestCase):
         # A mask-boundary change must not walk the next BF reference across
         # the image. The same feature still identifies this cell at t2.
         third_mask = merged.copy()
-        third_mask[:, 960:] = 0
+        third_mask[:, 946:] = 0
         third = tracker.update(0, 2, current,
             [TrenchTarget('a', result.points_yx[0])], third_mask,
             pose_override=TrenchPose())
@@ -159,10 +194,10 @@ class CellIdentityTests(unittest.TestCase):
             trusted = tracker._positions[0].appearance_targets['a']
             shifted = point + (0, 6)
             missed = tracker.update(0, 1, textured_cell(shape, shifted),
-                [TrenchTarget('a', point)], labels_at(point+(0, 40)),
+                [TrenchTarget('a', point)], labels_at(point+(0, 60)),
                 pose_override=TrenchPose())
             self.assertFalse(missed.accepted[0])
-            self.assertEqual(missed.reasons, ('missing_cellpose_mask',))
+            self.assertEqual(missed.reasons, ('mask_identity_overlap',))
             np.testing.assert_array_equal(missed.points_yx[0], point)
             self.assertIs(tracker._positions[0].appearance_targets['a'], trusted)
             self.assertEqual(missed.labels[tuple(shifted.astype(int))], 0)
@@ -198,7 +233,7 @@ class CellIdentityTests(unittest.TestCase):
                     np.testing.assert_allclose(update.points_yx[0], centroid)
                     state = tracker._positions[0].appearance_targets['mother']
                     np.testing.assert_allclose(state.reference.point_yx, center)
-                    self.assertLessEqual(update.results[0].step_px, 45)
+                    self.assertLessEqual(update.results[0].step_px, 25)
                     previous = update.points_yx[0]
 
     def test_oversized_cellpose_mask_still_holds_without_poisoning_identity(self):
@@ -230,32 +265,38 @@ class CellIdentityTests(unittest.TestCase):
     def test_centroid_movement_limit_holds_without_poisoning_and_accepts_boundary(self):
         point = np.asarray((468., 900.))
         shape = (1024, 1344)
-        yy, xx = np.indices(shape)
-        original_mask = ((yy-point[0])**2+(xx-point[1])**2 < 18**2).astype(np.uint16)
+        # These masks overlap substantially at every tested displacement, so
+        # mask identity passes and cannot hide a broken final-centroid cap.
+        def labels_at(shift):
+            labels = np.zeros(shape, dtype=np.uint16)
+            labels[458:479, 840+shift:961+shift] = 8
+            return labels
+        original_mask = labels_at(0)
         image = textured_cell(shape, point)
-        for limit in (45, 12):
+        for limit in (35, 12, 45):
             with self.subTest(limit=limit):
                 tracker = TrenchConstraintTracker(replace(DEFAULT_TRENCH_CONFIG, maximum_step_px=limit))
                 first = tracker.update(0, 0, image, [TrenchTarget('a', point)],
                     original_mask, pose_override=TrenchPose())
                 self.assertTrue(first.accepted[0], first.reasons)
                 trusted = tracker._positions[0].appearance_targets['a']
-                extended = np.zeros(shape, dtype=np.uint16)
-                extended[462:475, 890:900+2*(limit+1)+11] = 8
+                camera_limit = min(35, limit)
+                extended = labels_at(camera_limit + 1)
                 rejected = tracker.update(0, 1, image, [TrenchTarget('a', point)],
                     extended, pose_override=TrenchPose())
-                self.assertFalse(rejected.accepted[0])
-                self.assertIn('maximum_step', rejected.reasons[0])
+                self.assertEqual(rejected.reasons, ('on_cell_fallback',))
+                self.assertIn('camera_step', rejected.results[0].identity_reason)
                 np.testing.assert_array_equal(rejected.points_yx[0], point)
                 self.assertIs(tracker._positions[0].appearance_targets['a'], trusted)
-                extended[:, 900+2*limit+11:] = 0
+                extended = labels_at(camera_limit)
                 accepted = tracker.update(0, 2, image, [TrenchTarget('a', point)],
                     extended, pose_override=TrenchPose())
                 self.assertTrue(accepted.accepted[0], accepted.reasons)
-                np.testing.assert_allclose(accepted.points_yx[0], point+(0, limit))
-                self.assertAlmostEqual(accepted.results[0].step_px, limit)
+                self.assertEqual(accepted.reasons, ('accepted',))
+                np.testing.assert_allclose(accepted.points_yx[0], point+(0, camera_limit))
+                self.assertAlmostEqual(accepted.results[0].step_px, camera_limit)
 
-    def test_centroid_in_mask_hole_is_held_instead_of_projected(self):
+    def test_centroid_in_mask_hole_preserves_a_tentative_interior_aim(self):
         shape = (1024, 1344)
         point = np.asarray((468., 900.))
         image = textured_cell(shape, point)
@@ -264,8 +305,8 @@ class CellIdentityTests(unittest.TestCase):
         mask &= ~((yy >= 462) & (yy < 475) & (xx >= 904) & (xx < 917))
         update = TrenchConstraintTracker().update(0, 0, image,
             [TrenchTarget('a', point)], mask.astype(np.uint16), pose_override=TrenchPose())
-        self.assertFalse(update.accepted[0])
-        self.assertIn('centroid_in_cell', update.reasons[0])
+        self.assertEqual(update.reasons, ('on_cell_fallback',))
+        self.assertIn('centroid_in_cell', update.results[0].identity_reason)
         np.testing.assert_array_equal(update.points_yx[0], point)
 
     def test_movement_is_measured_from_previous_centroid_not_identity_feature(self):
@@ -289,7 +330,7 @@ class CellIdentityTests(unittest.TestCase):
         self.assertAlmostEqual(second.results[0].step_px, 10)
         np.testing.assert_allclose(tracker._positions[0].appearance_targets['a'].reference.point_yx, shifted)
 
-    def test_centroid_limit_compensates_device_motion_and_stays_in_trench(self):
+    def test_well_registered_but_unreachable_cell_keeps_previous_camera_aim(self):
         point = np.asarray((468., 900.))
         shape = (1024, 1344)
         yy, xx = np.indices(shape)
@@ -307,10 +348,9 @@ class CellIdentityTests(unittest.TestCase):
             result = tracker.update(0, 1, textured_cell(shape, predicted),
                 [TrenchTarget('a', first.points_yx[0])], current_labels,
                 pose_override=pose, trench_center_yx=predicted)
-        self.assertTrue(result.accepted[0], result.reasons)
-        np.testing.assert_allclose(result.points_yx[0], np.argwhere(current_labels).mean(0))
-        self.assertLess(result.results[0].step_px, 5)
-        self.assertGreater(np.linalg.norm(result.points_yx[0]-point), 45)
+        self.assertFalse(result.accepted[0])
+        self.assertIn('camera_step', result.reasons[0])
+        np.testing.assert_array_equal(result.points_yx, first.points_yx)
 
 
 if __name__ == '__main__':

@@ -46,7 +46,7 @@ class WidgetSeparationTests(unittest.TestCase):
                     source,
                 )
                 self.assertIn(
-                    "self.mda_suppress_pillars_check.setVisible(checked)",
+                    "update_trench_pillar_visibility(self)",
                     source,
                 )
                 self.assertIn(
@@ -105,7 +105,7 @@ class WidgetSeparationTests(unittest.TestCase):
                     source,
                 )
                 self.assertIn(
-                    "self.mda_constrain_trenches_check.setVisible(checked)",
+                    "update_trench_pillar_visibility(self)",
                     source,
                 )
                 self.assertIn(

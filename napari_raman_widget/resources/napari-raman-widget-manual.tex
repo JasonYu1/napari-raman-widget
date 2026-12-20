@@ -83,6 +83,9 @@ before connecting, because connection loads the devices and changes the process
 working directory.
 
 \fieldtable
+Show trench and pillar options & off on first use & Reveals trench/pillar
+selection filters, trench FOV discovery and tracking controls throughout the
+widget. Remembers its checked state across launches; hiding preserves settings.\\
 Micro-Manager config (.cfg) & \code{test3.cfg} & Device configuration used for
 the device setup. The browse button filters for CFG files. During
 connection the widget also attempts a GFP-to-BF channel warm-up.\\
@@ -444,9 +447,10 @@ Exclude rectangular trap pillars & off & Removes segmented labels matching the
 calibrated trap-pillar geometry before creating cell targets.\\
 Constrain cells to learned trapezoid trenches & off & Segments only registered,
 cap-safe trench pixels inside the circular selection region and partitions gaps
-between neighboring masks. The background point stays inside the circle but
-outside every registered trench; if the requested clearance is unavailable,
-the nearest valid outside-trench pixel is used. Invalid geometry fails closed.\\
+between neighboring masks. The background point stays outside the continuous
+left outer device wall, confirmed in BF, preferably 45 pixels away (15--50
+pixels allowed). Nearby background outside the circle is allowed. Fields with
+no verified outer wall or exterior background are skipped.\\
 \finishfieldtable
 
 \ui{Run automated selection} prepares the external MDA widget, performs Cellpose-based
@@ -506,10 +510,12 @@ selection autofocus list before applying overrides, so set this explicitly when
 using a substantially different autofocus override.\\
 Raman glass offset (um) & 5; -1000 to 1000 & Axial offset used for the Raman measurement.\\
 Autofocus search range & 6; 0.1--1000 & Coarse autofocus range; hidden if autofocus is None.\\
-Maximum autofocus Z jump (um) & 5.5; 0.1--1000 & Largest accepted focus
+Maximum autofocus Z jump (um) & 8.5; 0.1--1000 & Largest accepted focus
 change from the previous Z after the first time point. At t=0 any finite shift
 is allowed. Later larger shifts and all non-finite results restore the previous Z.\\
 Autofocus search pts & 8; 2--500 & Coarse autofocus sample count.\\
+Laser autofocus camera exposure (ms) & 0.1 & Camera exposure for each image in
+both the coarse and fine laser autofocus scans.\\
 Laser fine search range (+/- um) & 1.5; 0.1--1000 & Fine range shown only for laser autofocus.\\
 Laser fine search pts & 8; 2--500 & Fine laser-autofocus sample count.\\
 Segment and track & off & Re-segments images and updates aiming during a time series.\\
@@ -524,19 +530,27 @@ tracking. Larger jumps are rejected. Trench tracking compensates for registered
 device motion before applying the limit.\\
 Constrain cells to learned trapezoid trenches & off & Segments and tracks only the
 trench containing or nearest the selection circle's center. Its full registered
-interior replaces the circular crop; the first 2 flat-tip lengths remain a
-no-cell region. Other trenches do not contribute tracking updates or new targets;
-invalid geometry holds tracking and suppresses new targets. Local brightfield
-appearance and a reverse match establish cell identity instead of particle-label
-assignment. The connected Cellpose outline is kept without watershed refinement.
-After identifying the cell, its mask's center of mass becomes the Raman aim if
-that center is inside the cell and safe trench and satisfies the maximum tracking
-movement. The image feature used for identity stays independent of this centering.
-Missing masks, unsafe centers, and ambiguous updates retain the exact previous aim and do not
-replace the appearance reference. If no selected target has valid current cell
-labels, Raman uses the previous positions and sampling pattern instead of skipping
-the acquisition. Masks are not fabricated for this fallback. Saved tracking masks
-and aims include the safeguards, live edits, and any Raman-position fallback.\\
+interior supplies the straightened brightfield strip for the bundled
+\texttt{cellpose\_buds\_ft} model. The closed-tip exclusion extends half a
+flat-tip length into the trench. The open-end search adds 28 native camera
+pixels. An overlapping cell can retain its visible contour farther toward the
+opening, within the side walls and the camera field. Motion-only btrack uses the available frames,
+wall registration, brightfield landmarks and neighboring cells' motion.
+During group motion the tracker can correct a link when the cell's
+brightfield appearance matches in both directions and two nearby cells
+move with it. A single unmatched cell between the same two identified
+neighbors can keep its Raman mark if its outline and relative position agree.
+This neighbor-assisted mark stays yellow.
+Candidates must retain at least 50\% of the last assigned cell area.
+A tentative aim uses a reachable unclaimed cell or stays at the previous aim.
+Each automatic update stays within 35 camera pixels or the smaller configured
+limit. Yellow points are uncertain and their spectra carry
+\texttt{\_uncertain}. A manual edit starts a new selection.
+Cells and sampling spots assigned to another Raman target are excluded. If a
+conflict leaves no eligible sampling spot for that target, it receives no second
+exposure. A verified target returns to its original color and its sampling pattern
+is limited to its own cell mask. You can drag a point to correct its aim. The run records manual
+drags and tracking decisions in \texttt{aiming/tracking.log}.\\
 Segment channel & BF initially & Micro-Manager channel used for segmentation.\\
 Image rescale factor & 2.0; 0.1--100 & Image scale used during segmentation.\\
 Cellpose model & installed models; cyto2 preferred & Model for time-series re-segmentation.\\
@@ -548,6 +562,9 @@ the Raman sequence. In non-batch mode it is multiplied by the aiming-pattern mul
 Loops (time points) & 100; 1--1,000,000 & Number of temporal repetitions.\\
 Interval (s) & 600; 0--1,000,000 & Requested interval between time points.\\
 Refocus \& segment every & 1 & Cadence in time points; 1 means every time point.\\
+Collect cell Raman every (time points) & 1 & Collect target spectra at $t=0$ and
+every $N$ time points thereafter. For example, set refocus and segment to 1 and
+cell Raman to 3 to update aims each time point and collect at $t=0,3,6,\ldots$.\\
 Z relative (comma-separated um) & \code{0, 4} & Relative Z planes used to replace
 the sequence Z plan. Values must parse as floats.\\
 Raman z indices & \code{0} & Zero-based indices into the Z list where Raman is
@@ -603,15 +620,19 @@ Imaging positions & Zero-based position indices that receive imaging.\\
 Raman glass offset & Axial offset between glass focus and Raman measurement.\\
 Autofocus range / points & Extent and sampling count of the coarse focus search.\\
 Maximum autofocus Z jump & Rejection limit relative to the previous accepted Z;
-applies after the first time point and defaults to 5.5 micrometers.\\
+applies after the first time point and defaults to 8.5 micrometers.\\
 Laser fine range / points & Extent and sampling count of laser fine focus.\\
+Laser autofocus camera exposure & Camera exposure in milliseconds for each coarse
+and fine laser autofocus image. Defaults to 0.1 ms.\\
 Segment and track & Re-detects cells and updates aiming during the time series.\\
 Maximum tracking movement & Limits movement per tracking update in full-resolution
-pixels (default 45); trench tracking corrects for device drift first.\\
+pixels (default 35). Trench tracking checks both registered motion and camera movement.\\
 Automatically add new cells & Adds one live cell-layer target for each new tracked mask.\\
 Exclude rectangular trap pillars & Rejects pillar-shaped labels before aiming updates.\\
 Constrain cells to learned trenches & Uses the circle center to select one trench,
-segments its full cap-safe interior, and restricts tracking to that trench.\\
+segments its full cap-safe interior, and matches the previous accepted cell mask
+before updating its center of mass. Ambiguous updates retain the previous aim
+and trusted mask.\\
 Segment channel & Image channel used for segmentation.\\
 Image rescale factor & Resampling factor supplied to segmentation.\\
 Cellpose model & Model used for repeated cell segmentation.\\
@@ -620,6 +641,7 @@ Tracking config & JSON settings used for cell/particle tracking.\\
 Exposure per cell & Raman exposure budget assigned to each selected cell.\\
 Loops / interval & Number of time points and requested spacing between them.\\
 Refocus \& segment every & Time-point cadence for focus and tracking updates.\\
+Collect cell Raman every & Time-point cadence for Raman exposures on selected targets.\\
 Z relative & Comma-separated relative Z planes in micrometres.\\
 Raman Z indices & Indices of relative Z planes receiving Raman acquisition.\\
 Add/remove fluorescence channel & Manages channel/exposure pairs in the sequence.\\

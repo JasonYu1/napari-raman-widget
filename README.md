@@ -144,6 +144,11 @@ RACER calibration, the output folder, wavelength, grating, and **Reload
 transformer**. This nested section starts collapsed; **Connect hardware** and
 **Disconnect** remain directly available in Loading.
 
+Check **Show trench and pillar options** in **Loading** to reveal the related
+selection filters, trench FOV discovery, and tracking controls throughout the
+widget. This preference is remembered between launches and starts unchecked
+on first use. Hiding these options preserves their current settings.
+
 <a id="changing-the-output-folder"></a>
 
 <details>
@@ -535,22 +540,147 @@ map alone does not identify a chemical species.
 
 In **Acquire > Run Raman MDA**, **Advanced** starts collapsed and holds
 autofocus search ranges/points, autofocus and imaging positions,
-segment-and-track options, and the refocus/segmentation cadence. Collapsing
+segment-and-track options, and the separate time-point settings for tracking
+and cell Raman collection. Collapsing
 it preserves settings. Output, Raman glass offset, exposure, loops, interval,
 Z settings, extra channels, and Run/Stop remain outside Advanced.
 
+With **Laser** autofocus selected, **Laser autofocus camera exposure (ms)**
+sets the camera exposure for each image in both the coarse and fine Z scans.
+It defaults to **0.1 ms**.
+
+For example, enable **Segment and track**, set **Refocus & segment every** to
+**1** and **Collect cell Raman every** to **3**. Each position gets a fresh aim
+at every time point. Cell spectra are collected at **t=0, 3, 6, …**, using
+the selected Raman Z planes. On intervening time points the cell exposure
+and its priming pulse are skipped. Scheduled imaging and background laser
+autofocus continue. If the autofocus point overlaps a known cell target or
+its last segmented outline, the software keeps the previous focus on that
+time point. Brightfield software autofocus can still run there. Both intervals
+default to **1**. When the two schedules differ, Raman uses the latest tracked aim.
+
+When autofocus runs at every Nth position, the positions between autofocus
+sites reuse the preceding site's latest accepted focus Z at each time point.
+For example, autofocus at positions 0 and 3 makes positions 1 and 2 follow
+position 0, and positions 4 and 5 follow position 3. Z-stack offsets are added
+to that baseline afterward. On time points where refocusing is skipped, each
+group uses its autofocus site's last accepted result. The acquisition log
+reports the source position and reused Z.
+
+For combined trench discovery and target selection, use **Automated FOV +
+cell selection for trenches** in **Automated cell selection**. Start with the
+device in focus and load the pixel-to-stage Vandermonde calibration. Set the
+requested FOV count, survey X/Y ranges and steps, and maximum centering move.
+The default Y search range is **±20 µm**, with a **10 µm** step.
+The survey starts around the current stage XY, at the current focus Z; it does
+not autofocus while searching. Search ranges bound the survey image locations;
+centering can extend beyond those ranges by the maximum centering move.
+
+Set **Minimum cells per trench** (default **2**) and **Maximum cells per trench**
+(default **No limit**) to choose which trenches the survey accepts. Both limits
+include their endpoints. The survey counts eligible cells in the whole trench
+before and after centering. **N per FOV** controls how many of those cells are
+selected for acquisition. **Minimum tip distance (px)** is inside the
+**Automated FOV + cell selection for trenches** dropdown. It defaults to **30** and
+excludes masks whose center of mass is closer than that distance inward from
+the flat closed tip, measured along the trench axis after registration.
+**Minimum mask circularity** defaults to **0.65** on a 0–1 scale, using
+`4*pi*area/perimeter^2` with a Crofton perimeter estimate. Set either threshold
+to **0** to disable that filter. These are selection criteria: rejected masks
+are removed whole, and only eligible cells count toward the trench limits or become
+targets. Both controls apply to trench automated selection and the combined
+FOV survey; they do not change time-lapse tracking filters.
+
+The leftmost eligible cell (smallest image X coordinate) anchors the FOV: the stage moves its
+Cellpose mask center of mass to the shared selection-circle center. After each
+move, **Trench tip prediction tolerance (px)** sets how far the detected tip
+can be from its predicted position in the fresh BF image. The default is
+**80 pixels**. A skip reports the measured discrepancy and the selected limit.
+The survey then verifies the same cell by mask overlap. **Centering tolerance
+(px)** sets how close that cell must be to the circle center, with a default
+of **40 pixels** and up to two correction moves.
+For each rejected centering attempt, the survey log gives the folder under
+`trench_survey_skips` in the active output folder. Open `comparison.png` to
+see the starting tip in the before image and the predicted and detected tips
+in the after image. Each folder also contains the original brightfield TIFFs
+that were acquired and the pixel coordinates in `measurements.json`. If the
+survey cannot match the trench after a move, the comparison labels the
+detection as unavailable. A move rejected before acquisition has only a
+before TIFF.
+Duplicate trenches are suppressed using their calibrated stage locations.
+The final image supplies up to **N per FOV** cell centers from that trench
+inside the circle, starting with the anchor, and a background point when
+autofocus is enabled. For trench automated selection, background lies strictly
+outside the continuous left outer device wall, with a preferred 45-pixel gap
+and a permitted 15–50-pixel gap. The registered trench direction and raw BF
+confirm this outer wall separately from the trench tips. Placement prefers
+the circle, but may use nearby background outside it when necessary. If wall
+detection or this nearby placement fails, both trench selection paths try a
+fixed fallback **250 camera pixels left of the circle center, at the same Y**.
+The reason and fallback coordinates are logged, and the otherwise valid FOV is
+kept. The fallback can be outside the circle, but must remain inside the camera
+image, clear of cell/exclusion masks, and left of the whole registered device.
+A detected wall is still respected; without one, the fixed point must clear
+the expected outer platform (120 pixels beyond the leftmost trench plus a
+15-pixel margin). An off-camera or obstructed fallback is reported rather than
+clamped back onto the device. Normal placement still relaxes cell clearance
+only within its nearby exterior strip.
+Discovery segments trench interiors beyond
+the selection circle; walls and inter-trench spaces remain excluded.
+
+The survey runs as a cancellable acquisition job and cannot start during an
+MDA. It returns the stage to its starting position and restores the previous
+channel and exposure settings. Accepted results replace the FOV list and populate BF,
+mask, and point layers together; no second selection pass is needed. Stopping
+keeps completed, verified FOVs; an empty or failed survey preserves the previous
+selection. Generated positions use non-batch collection. They carry the survey's
+broader initial alignment search into the subsequent MDA so centered trenches
+remain recognizable. The tracker checks cell motion and previous-mask identity.
+
 During automated selection, enable **Select cells only inside learned
 trapezoid trenches** to globally register the learned device lattice before
-targets are created. Cellpose labels are clipped to wall-safe interiors and
-relabelled before their centers are calculated. A successful constrained
+targets are created. When cells share one stage position, the selection circle's
+center chooses the trench for both selection and tracking. Centering a separate
+stage position on each cell also permits selecting cells from multiple trenches.
+A successful constrained
 selection also enables the matching live-tracking guard for the upcoming MDA.
+Trench selection, refinement, FOV discovery and live tracking use the bundled
+`cellpose_buds_ft` checkpoint on native-resolution brightfield strips aligned
+from the closed end toward the opening. At the open end, the search includes
+28 additional native camera pixels along the trench axis. A second Bud pass
+can follow a cell's visible outline past that boundary when the cell overlaps
+the search region. Side-wall clearance and the camera edge bound the outline.
+Each Raman point requires
+an exclusive cell with at least 50% of its previously assigned area.
+The wall-safe region excludes the first **0.5 × d**
+inward from the closed tip, where `d` is its short flat edge (17 pixels in the
+learned template, giving an 8.5-pixel exclusion depth).
 Any field whose trench registration is below the confidence threshold is
 skipped without cell targets; other valid fields in the selection continue.
 
 For the learned trench device, enable **Constrain cells to learned trapezoid
-trenches** with segment-and-track. The tracker then keeps each cell in its
-initial trench, requires a wall-safe center of mass, and holds the previous
-valid target when a consecutive update exceeds the configured safety limit.
+trenches** with segment-and-track. Each target uses its initial trench and
+aims at a wall-safe cell center when the tracker can verify its identity.
+In **Setup → Loading**, turn on **Show trench and pillar options** to set
+**Trench pitch** to the center-to-center spacing in full-resolution camera
+pixels. The setting applies to the next trench selection, survey, refinement,
+or Raman run. The Raman MDA review and saved sequence record the pitch in use.
+The circle center chooses the trench once per position. Each later frame uses
+one shared, evolving wall alignment for Cellpose input and cell tracking, so
+accumulated stage drift neither changes the selected trench nor requires a new
+alignment against the initial image. Motion-only btrack uses observations through
+the current frame. The tracker checks these links against transported mask
+overlap and brightfield landmarks. Two neighbors moving together can support a
+local push toward the opening, and image evidence can also support leftward
+movement. During group motion, a forward and reverse brightfield match supported
+by two nearby cells can correct a Raman identity. If exactly one unmatched cell
+stays between the same two independently matched neighbors, a similar shape and
+position within the gap can keep its identity. This second match remains yellow.
+A local cyto2 outline can supply a tentative aim when Bud misses a cell.
+Every automatic move is limited to 35 full-resolution camera pixels or the
+smaller limit in **Acquire → Advanced**. A yellow point lands inside an eligible
+unclaimed cell or holds its last aim if none is reachable. Moving a point by
+hand starts a new selection from the displayed frame.
 The option is off by default and is independent of rectangular-pillar
 suppression.
 
