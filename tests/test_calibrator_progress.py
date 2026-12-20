@@ -4,8 +4,10 @@ import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import UUID
 
 import numpy as np
 import xarray as xr
@@ -44,7 +46,7 @@ class _Collector:
 
 
 class CalibratorProgressTests(unittest.TestCase):
-    def make_calibrator(self):
+    def make_calibrator(self, exposure=0.25):
         core = _Core()
         task = SimpleNamespace(
             out_stream=SimpleNamespace(output_buf_size=None),
@@ -58,9 +60,29 @@ class CalibratorProgressTests(unittest.TestCase):
             transformer=object(),
             collector=collector,
             repeats=2,
-            exposure=0.25,
+            exposure=exposure,
         )
         return calibrator, core, collector
+
+    def test_zarr_name_contains_raman_exposure_and_unique_id(self):
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "napari_raman_widget.calibration.calibrator.time.sleep"
+        ):
+            saved = set()
+            for exposure, label in ((1000.0, "1000"), (1000.0, "1000"), (123456.7, "123456.7")):
+                with self.subTest(exposure=exposure):
+                    calibrator, _, collector = self.make_calibrator(exposure)
+                    dataset = calibrator.collect_calibration_images(
+                        np.zeros((1, 2)), threshold=1, save_directory=folder,
+                    )
+                    path, = set(Path(folder).glob("*.zarr")) - saved
+                    saved.add(path)
+                    prefix, duration, unique_id = path.stem.split("_")
+                    self.assertEqual((prefix, duration), ("calibration", f"{label}ms"))
+                    self.assertEqual(UUID(unique_id).version, 4)
+                    self.assertEqual(collector.voltages[0][1], exposure)
+                    with xr.open_zarr(path) as reopened:
+                        xr.testing.assert_identical(reopened, dataset)
 
     def test_counts_only_accepted_points_then_processing_and_save(self):
         calibrator, core, collector = self.make_calibrator()

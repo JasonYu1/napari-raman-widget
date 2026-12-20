@@ -156,6 +156,10 @@ needed and validates it without reconnecting hardware. Hardware **Connect**
 also applies the selected folder automatically. The same Apply control is
 available in demo mode.
 
+The last successfully applied output folder is remembered and restored in
+both widgets on the next launch. Use **Apply folder** or hardware **Connect**
+to activate it; restoring the field alone does not change the active folder.
+
 Stop acquisitions, camera/Raman live mode, and MDA before applying: a running
 operation in any registered Raman or demo widget blocks the change. This
 changes the **process-wide working directory**, so it also affects relative

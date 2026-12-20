@@ -93,9 +93,10 @@ Vandermonde model (.json) & blank; example \code{vandermonde\_model.json} &
 Pixel-to-stage model used only when cells are physically centered. Required by
 automated \ui{Center cell} and \ui{Center clicked cells}. It complements the Raman
 aiming transformer.\\
-Output folder & blank = current directory & Created if needed, then made the process
-working directory during connection. Relative reference, map, model, and MDA paths
-are resolved from here. Changing the text after connection does not change directory.\\
+Output folder & last successfully applied folder; initially blank & Created if
+needed, then made the process working directory by \ui{Apply folder} or hardware
+connection. Relative reference, map, model, and MDA paths are resolved from here.
+Restoring or editing the field alone does not change directory.\\
 Center wavelength (nm) & 785.00; 0--2000 & Desired spectrometer center wavelength.
 The bold label shows the hardware value. \ui{Update wavelength} is enabled only after
 connection and applies the displayed wavelength to the spectrometer.\\

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import os
+import logging
 import tempfile
 from pathlib import Path
 from weakref import WeakSet, ref
 
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QSettings, Qt
 from qtpy.QtWidgets import QLabel, QPushButton
 
+from .widget_preferences import widget_settings
 
+
+_LOGGER = logging.getLogger(__name__)
+_OUTPUT_FOLDER_KEY = "output_folder"
 _OUTPUT_OWNERS = WeakSet()
 _INPUT_PATH_FIELDS = (
     "cfg_path", "tf_path", "sel_vdm_path", "dark_noise_path",
@@ -20,6 +25,16 @@ _INPUT_PATH_FIELDS = (
 
 def add_output_folder_controls(owner, out_row, loading_layout):
     """Keep folder application explicit: editing or browsing stages a path."""
+    # Restore the last applied folder as a staged value. Construction must not
+    # change cwd, create folders, or touch hardware, even for an offline drive.
+    if not owner.out_path.text().strip():
+        try:
+            previous = widget_settings().value(_OUTPUT_FOLDER_KEY, "")
+            if (isinstance(previous, str) and previous.strip()
+                    and "\0" not in previous and Path(previous).is_absolute()):
+                owner.out_path.setText(previous)
+        except Exception as error:
+            _LOGGER.warning("Could not restore the last output folder: %s", error)
     owner.apply_output_folder_btn = QPushButton("Apply folder")
     owner.apply_output_folder_btn.setToolTip(
         "Use this folder for new relative saves without reconnecting. "
@@ -140,6 +155,16 @@ def apply_output_folder(owner, *, show_success=True, preserve_inputs=True):
         label = getattr(item, "output_folder_status", None)
         if label is not None:
             label.setText(f"Active folder: {target}")
+    try:
+        settings = widget_settings()
+        settings.setValue(_OUTPUT_FOLDER_KEY, str(target))
+        settings.sync()
+        if settings.status() != QSettings.NoError:
+            _LOGGER.warning("Output folder applied, but could not remember it for next launch")
+    except Exception as error:
+        # A preference write failure cannot undo or invalidate a successful
+        # folder change (including the silent application during Connect).
+        _LOGGER.warning("Output folder applied, but could not remember it: %s", error)
     if show_success:
         owner.status.setText(f"Status: output folder applied for new saves → {target}")
     return True

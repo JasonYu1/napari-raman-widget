@@ -44,7 +44,7 @@ class Calibrator:
     repeats
         Number of spectral acquisitions at each calibration position.
     exposure
-        Raman exposure time at each position.
+        Raman exposure time in milliseconds at each position.
     max_volts
         Maximum galvo voltage used during calibration.
     """
@@ -83,6 +83,7 @@ class Calibrator:
         Stop requests take effect between complete camera acquisitions.
         Cancelled acquisition data is not saved as a complete calibration.
         """
+        exposure_ms = self.exp
         volts = np.asarray(volts, dtype=float)
 
         if volts.ndim != 2 or volts.shape[1] != 2:
@@ -142,7 +143,7 @@ class Calibrator:
 
                 spectrum = self.collector.collect_spectra_pts(
                     repeated_voltages,
-                    self.exp,
+                    exposure_ms,
                 )
 
                 spectra.append(spectrum)
@@ -216,10 +217,8 @@ class Calibrator:
             exist_ok=True,
         )
 
-        save_path = (
-            save_directory
-            / f"calibration_{uuid.uuid4()}.zarr"
-        )
+        exposure_label = np.format_float_positional(exposure_ms, trim="-")
+        save_path = save_directory / f"calibration_{exposure_label}ms_{uuid.uuid4()}.zarr"
 
         if progress_callback is not None:
             progress_callback(

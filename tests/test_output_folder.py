@@ -15,6 +15,7 @@ from qtpy.QtCore import QCoreApplication, QEvent
 from qtpy.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
 
 from napari_raman_widget import output_folder
+from napari_raman_widget.widget_preferences import widget_settings
 
 
 class _Guard:
@@ -36,6 +37,9 @@ class OutputFolderTests(unittest.TestCase):
         self.original_cwd = Path.cwd()
         self.temporary = tempfile.TemporaryDirectory()
         self.base = Path(self.temporary.name).resolve()
+        self.settings = widget_settings(self.base / "widget-preferences.ini")
+        self.settings_patch = patch.object(output_folder, "widget_settings", return_value=self.settings)
+        self.settings_patch.start()
         os.chdir(self.base)
         self.owners = []
 
@@ -47,6 +51,7 @@ class OutputFolderTests(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.owners.clear()
         gc.collect()
+        self.settings_patch.stop()
         self.temporary.cleanup()
 
     def owner(self, path=""):
@@ -96,6 +101,72 @@ class OutputFolderTests(unittest.TestCase):
         self.assertEqual(Path.cwd(), self.base)
         self.assert_active(owner, self.base)
         self.assertFalse((self.base / "later").exists())
+        self.assertIsNone(self.settings.value("output_folder"))
+
+    def test_applied_folder_is_restored_without_applying_or_probing_it(self):
+        first = self.owner("results")
+        self.assertTrue(self.apply(first, preserve_inputs=False))
+        expected = str(self.base / "results")
+        self.assertEqual(self.settings.value("output_folder"), expected)
+        os.chdir(self.base)
+        with patch.object(output_folder.Path, "mkdir") as make_directory, \
+                patch.object(output_folder.tempfile, "TemporaryFile") as probe, \
+                patch.object(output_folder.os, "chdir") as change_directory, \
+                patch.object(output_folder, "_busy_reason") as hardware_check:
+            reopened = self.owner()
+        self.assertEqual(reopened.out_path.text(), expected)
+        self.assertEqual(Path.cwd(), self.base)
+        self.assert_active(reopened, self.base)
+        make_directory.assert_not_called()
+        probe.assert_not_called()
+        change_directory.assert_not_called()
+        hardware_check.assert_not_called()
+
+    def test_saved_offline_folder_is_staged_without_existence_checks(self):
+        previous = str(self.base / "not-mounted" / "results")
+        self.settings.setValue("output_folder", previous)
+        with patch.object(output_folder.Path, "exists", side_effect=AssertionError("must not probe")):
+            owner = self.owner()
+        self.assertEqual(owner.out_path.text(), previous)
+        self.assertEqual(Path.cwd(), self.base)
+
+    def test_invalid_saved_folders_are_ignored(self):
+        for value in ("relative/path", "bad\0folder", 12, ["invalid"], ""):
+            with self.subTest(value=value):
+                self.settings.setValue("output_folder", value)
+                self.assertEqual(self.owner().out_path.text(), "")
+
+    def test_remembered_folder_does_not_override_explicit_field_value(self):
+        self.settings.setValue("output_folder", str(self.base / "remembered"))
+        self.assertEqual(self.owner("explicit").out_path.text(), "explicit")
+
+    def test_failed_or_blocked_apply_keeps_last_successful_folder(self):
+        previous = str(self.base / "previous")
+        self.settings.setValue("output_folder", previous)
+        owner = self.owner("new")
+        owner._live_raman_worker = object()
+        self.assertFalse(self.apply(owner))
+        self.assertEqual(self.settings.value("output_folder"), previous)
+        owner._live_raman_worker = None
+        with patch.object(output_folder.os, "chdir", side_effect=OSError("unavailable")):
+            self.assertFalse(self.apply(owner))
+        self.assertEqual(self.settings.value("output_folder"), previous)
+
+    def test_preference_failure_does_not_invalidate_applied_folder(self):
+        owner = self.owner("results")
+        with patch.object(output_folder, "widget_settings", side_effect=OSError("settings unavailable")), \
+                self.assertLogs(output_folder._LOGGER, level="WARNING") as logs:
+            self.assertTrue(self.apply(owner))
+        self.assertEqual(Path.cwd(), self.base / "results")
+        self.assert_active(owner, self.base / "results")
+        self.assertIn("could not remember", logs.output[0])
+
+    def test_preference_read_failure_keeps_widget_usable(self):
+        with patch.object(output_folder, "widget_settings", side_effect=OSError("settings unavailable")), \
+                self.assertLogs(output_folder._LOGGER, level="WARNING"):
+            owner = self.owner()
+        self.assertEqual(owner.out_path.text(), "")
+        self.assert_active(owner, self.base)
 
     def test_relative_path_is_normalized_and_repeated_apply_does_not_nest(self):
         owner = self.owner("  results  ")
