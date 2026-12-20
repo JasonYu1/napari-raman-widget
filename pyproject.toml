@@ -28,7 +28,7 @@ dependencies = [
     "qtpy",
     "requests",
     "raman-control @ git+https://github.com/JasonYu1/raman-control.git@5cc3e46f2faa1075806b2f16b1bd80deba5c4b2c",
-    "raman-mda-engine @ git+https://github.com/JasonYu1/raman-mda-engine.git@a90f67e660c2d3b25fdad24bf6b0e70091368aad",
+    "raman-mda-engine @ git+https://github.com/JasonYu1/raman-mda-engine.git@d8b0e1a4a7fbceb5ecedd78d3d1b7cffaefe8eea",
     "scikit-image",
     "scikit-learn",
     "scipy",
