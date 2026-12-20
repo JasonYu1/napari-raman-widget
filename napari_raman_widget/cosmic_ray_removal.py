@@ -11,7 +11,9 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
-from collections.abc import Mapping
+import warnings
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -32,6 +34,28 @@ _IMAGE_OFF_SUPPORT_SEED_SIGMA = 8.0
 _IMAGE_OFF_SUPPORT_GROWTH_SIGMA = 4.0
 _IMAGE_OFF_SUPPORT_MAX_PIXELS = 100
 _IMAGE_OFF_SUPPORT_MAX_WIDTH = 10
+_PARTICLE_EVENT_API = ("ProjectedEvents", "project_image_events")
+_IMAGE_STACK_DIMENSIONS = ("repeat", "detector_y", "detector_x")
+# Detector settings that fix how much charge, in ADU, one particle leaves in a
+# column. Exposure and read mode are deliberately absent: the charge does not
+# depend on either, so image-mode dark frames at any exposure can be pooled.
+_PARTICLE_EVENT_SIGNATURE_KEYS = (
+    "collector_type",
+    "camera_serial",
+    "detector_x_start",
+    "detector_x_stop_exclusive",
+    "detector_x_bin",
+    "detector_y_start",
+    "detector_y_stop_exclusive",
+    "ad_channel_index",
+    "bit_depth",
+    "preamp_gain_index",
+    "preamp_gain",
+    "horizontal_shift_speed_index",
+    "horizontal_shift_speed",
+    "output_amplifier_index",
+    "em_gain_mode",
+)
 
 
 def _image_off_support_calibration(
@@ -425,6 +449,323 @@ def _store_metadata_warnings(
     return tuple(warnings)
 
 
+def _particle_event_paths(paths: Any) -> tuple[Path, ...]:
+    """Normalize the optional particle-event sources to distinct paths."""
+
+    if paths is None:
+        return ()
+    if isinstance(paths, (str, Path)):
+        paths = (paths,)
+    if not isinstance(paths, Sequence):
+        raise TypeError(
+            "particle_event_paths must be a path or a sequence of paths"
+        )
+    resolved = []
+    for value in paths:
+        if not isinstance(value, (str, Path)) or not str(value).strip():
+            raise TypeError("particle_event_paths must contain paths")
+        resolved.append(Path(value).expanduser().resolve())
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("particle_event_paths must not list a source twice")
+    return tuple(resolved)
+
+
+def _signature_values(metadata: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Return a store's detector acquisition signature as plain values."""
+
+    name = "racer_detector_signature"
+    value = metadata.get(name)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"calibration metadata {name!r} is not valid JSON"
+            ) from error
+    if not isinstance(value, Mapping):
+        raise ValueError(f"calibration metadata {name!r} must be an object")
+    return dict(value)
+
+
+def _particle_event_file(racer: Any, path: Path) -> Any:
+    """Read particle events saved from RACER's ``ProjectedEvents``."""
+
+    names = ("column_charges_adu", "event_widths")
+    try:
+        # Opening the file here closes it even when it is not an archive.
+        with path.open("rb") as stream:
+            archive = np.load(stream, allow_pickle=False)
+            if not hasattr(archive, "files"):
+                raise ValueError("it is not an .npz archive")
+            with archive:
+                missing = [name for name in names if name not in archive.files]
+                if missing:
+                    raise ValueError("it lacks " + " and ".join(missing))
+                charges, widths = (
+                    np.asarray(archive[name]) for name in names
+                )
+        return racer.ProjectedEvents(charges, widths)
+    except Exception as error:
+        raise ValueError(
+            f"could not read saved particle events from {path}: {error}"
+        ) from error
+
+
+def _image_dark_stack(
+    path: Path,
+) -> tuple[Any, dict[str, Any], tuple[Any, ...]]:
+    """Open one image-mode dark stack without reading its frames.
+
+    The frames stay on disk: RACER reads them in pieces while it looks for
+    particle events, so a multi-gigabyte stack never has to fit in memory.
+    """
+
+    try:
+        zarr = importlib.import_module("zarr")
+    except ModuleNotFoundError as error:
+        raise ImportError(
+            "RACER Zarr calibration loading requires zarr; reinstall "
+            "napari-raman-widget with its declared dependencies."
+        ) from error
+    try:
+        root = zarr.open_group(str(path), mode="r")
+        metadata = dict(root.attrs)
+        variable = metadata.get("data_variable", "signal")
+        signal = (
+            root[variable]
+            if isinstance(variable, str) and variable in root
+            else None
+        )
+        dimensions = (
+            () if signal is None
+            else tuple(signal.attrs.get("_ARRAY_DIMENSIONS", ()))
+        )
+        columns = (
+            tuple(np.asarray(root["detector_x"][:]).tolist())
+            if signal is not None and "detector_x" in root
+            else None
+        )
+    except Exception as error:
+        raise ValueError(
+            f"could not read image-mode dark frames from {path}: {error}"
+        ) from error
+    if (
+        signal is None
+        or getattr(signal, "ndim", None) != 3
+        or (dimensions and dimensions != _IMAGE_STACK_DIMENSIONS)
+        or metadata.get("read_mode") not in (None, "image")
+        or np.dtype(signal.dtype).kind not in "uif"
+    ):
+        raise ValueError(
+            f"{path} is not an image-mode detector stack with dimensions "
+            "(repeat, detector_y, detector_x)"
+        )
+    if columns is None:
+        columns = tuple(range(int(signal.shape[2])))
+    return signal, metadata, columns
+
+
+def _check_image_dark_stack(
+    path: Path,
+    metadata: Mapping[str, Any],
+    columns: tuple[Any, ...],
+    *,
+    expected_columns: tuple[Any, ...],
+    closed_metadata: Mapping[str, Any],
+) -> tuple[float | None, bool]:
+    """Reject an unsuitable stack; report its saturation and verifiability.
+
+    A stack is verified only when it states that it was recorded with the
+    shutter closed and both it and the FVB closed-shutter store carry detector
+    signatures that agree on every setting that fixes the charge scale.
+    """
+
+    if columns != expected_columns:
+        raise ValueError(
+            f"{path} does not use the same detector columns as the FVB "
+            "closed-shutter stack"
+        )
+    role = metadata.get("racer_role")
+    if role is not None and str(role) != "closed_shutter":
+        raise ValueError(
+            f"{path} has racer_role={role!r}; particle events need "
+            "closed_shutter frames"
+        )
+    units = metadata.get("units")
+    if units is not None and str(units).strip().upper() != "ADU":
+        raise ValueError(f"{path} units must be 'ADU', not {units!r}")
+
+    def positive(name: str, values: Mapping[str, Any]) -> float | None:
+        if name not in values:
+            return None
+        try:
+            number = float(values[name])
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"calibration metadata {name!r} must be numeric"
+            ) from error
+        if not np.isfinite(number) or number <= 0:
+            raise ValueError(
+                f"calibration metadata {name!r} must be finite and positive"
+            )
+        return number
+
+    gain = positive("gain_e_per_adu", metadata)
+    closed_gain = positive("gain_e_per_adu", closed_metadata)
+    if gain is not None and closed_gain is not None and gain != closed_gain:
+        raise ValueError(
+            f"{path} was recorded at a different gain_e_per_adu than the "
+            "FVB closed-shutter stack"
+        )
+    saturation = positive("saturation_adu", metadata)
+
+    signature = _signature_values(metadata)
+    closed_signature = _signature_values(closed_metadata)
+    if signature is not None and closed_signature is not None:
+        differing = [
+            key
+            for key in _PARTICLE_EVENT_SIGNATURE_KEYS
+            if signature.get(key) is not None
+            and closed_signature.get(key) is not None
+            and signature[key] != closed_signature[key]
+        ]
+        if differing:
+            raise ValueError(
+                f"{path} was recorded with different detector settings than "
+                "the FVB closed-shutter stack: " + ", ".join(differing)
+            )
+    verified = (
+        role is not None
+        and signature is not None
+        and closed_signature is not None
+    )
+    return saturation, verified
+
+
+def _load_particle_events(
+    racer: Any,
+    paths: tuple[Path, ...],
+    *,
+    columns: tuple[Any, ...],
+    closed_metadata: Mapping[str, Any],
+    saturation_adu: float,
+) -> tuple[Any, tuple[str, ...]]:
+    """Pool particle events from image-mode dark stacks and saved files.
+
+    A directory is an image-mode closed-shutter Zarr stack, in which RACER
+    finds the events; a file holds events RACER found earlier. Every source is
+    pooled into the one charge list RACER-1D draws on.
+
+    The sources are read in name order, whatever order they were listed in.
+    RACER draws a fixed number of charges from a long list, and which ones it
+    draws depends on the order of that list, so the same set of sources must
+    always produce the same list.
+    """
+
+    pooled = []
+    stacks = []
+    saturations = set()
+    unverified = []
+    for path in sorted(paths, key=lambda source: (source.name, str(source))):
+        if path.is_dir():
+            signal, metadata, stack_columns = _image_dark_stack(path)
+            stated_saturation, verified = _check_image_dark_stack(
+                path,
+                metadata,
+                stack_columns,
+                expected_columns=columns,
+                closed_metadata=closed_metadata,
+            )
+            stacks.append(signal)
+            saturations.add(
+                float(saturation_adu)
+                if stated_saturation is None
+                else stated_saturation
+            )
+            if not verified:
+                unverified.append(path.name)
+        elif path.is_file():
+            pooled.append(_particle_event_file(racer, path))
+            unverified.append(path.name)
+        else:
+            raise FileNotFoundError(
+                "particle events must be image-mode closed-shutter Zarr "
+                f"directories or saved .npz event files: {path}"
+            )
+    if stacks:
+        if len(saturations) != 1:
+            raise ValueError(
+                "image-mode dark stacks for particle events must share one "
+                "saturation_adu"
+            )
+        try:
+            pooled.append(
+                racer.project_image_events(
+                    *stacks, saturation_adu=saturations.pop()
+                )
+            )
+        except ValueError as error:
+            raise ValueError(
+                "the image-mode dark frames did not yield particle events: "
+                f"{error}"
+            ) from error
+    if len(pooled) == 1:
+        events = pooled[0]
+    else:
+        events = racer.ProjectedEvents(
+            np.concatenate(
+                [np.asarray(part.column_charges_adu) for part in pooled]
+            ),
+            np.concatenate([np.asarray(part.event_widths) for part in pooled]),
+        )
+    if not unverified:
+        return events, ()
+    return events, (
+        "particle events from " + ", ".join(unverified) + " cannot be "
+        "verified against the detector settings; use only image-mode dark "
+        "frames from this camera at the same gain and readout settings",
+    )
+
+
+@contextmanager
+def _without_charge_list_console_warning():
+    """Silence RACER's console note on a short charge list.
+
+    The widget reports the same condition in its own status line, where the
+    operator will see it and where it can name the control that fixes it.
+    """
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="the particle charge list holds",
+            category=UserWarning,
+        )
+        yield
+
+
+def _fvb_charge_list_warning(calibrator: Any) -> str:
+    """Say that RACER-1D is drawing on the FVB dark stack's own events."""
+
+    fitted = getattr(
+        getattr(calibrator, "_dark", None), "particle_calibration", None
+    )
+    try:
+        charges = int(np.asarray(fitted.charge_samples_adu).size)
+        events = int(fitted.n_source_events)
+    except (AttributeError, TypeError, ValueError):
+        detail = ""
+    else:
+        detail = f" ({charges} charges from {events} events)"
+    return (
+        "RACER-1D particle charges come only from the FVB closed-shutter "
+        f"stack{detail}; add image-mode dark frames under Particle events "
+        "to use the published calibration"
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _StoreCalibrationData:
     table: Any = field(repr=False)
@@ -590,6 +931,9 @@ class RacerCalibration:
     calibration_options: Mapping[str, Mapping[str, int | float]] = field(
         default_factory=dict
     )
+    particle_event_paths: tuple[Path, ...] = ()
+    particle_event_count: int | None = None
+    particle_charge_count: int | None = None
 
     def __post_init__(self) -> None:
         if self.read_mode not in _SUPPORTED_READ_MODES:
@@ -650,6 +994,26 @@ class RacerCalibration:
             "open_reference_path",
             None if reference_path is None else Path(reference_path).resolve(),
         )
+
+        particle_paths = tuple(
+            Path(path).resolve() for path in self.particle_event_paths
+        )
+        counts = (self.particle_event_count, self.particle_charge_count)
+        if particle_paths:
+            if self.read_mode != "fvb":
+                raise ValueError("particle events apply only to FVB calibration")
+            if (
+                any(type(count) is not int for count in counts)
+                or counts[0] < 1
+                or counts[1] < counts[0]
+            ):
+                raise ValueError(
+                    "particle event and charge counts must describe the "
+                    "selected sources"
+                )
+        elif counts != (None, None):
+            raise ValueError("particle event counts require their sources")
+        object.__setattr__(self, "particle_event_paths", particle_paths)
 
         fvb_sigma = self._fvb_dark_sigma_adu
         if fvb_sigma is not None:
@@ -909,6 +1273,9 @@ def load_racer_calibration(
     closed_shutter_path: str | Path,
     open_reference_path: str | Path | None = None,
     *,
+    particle_event_paths: (
+        str | Path | Sequence[str | Path] | None
+    ) = None,
     calibration_options: Mapping[str, Mapping[str, int | float]] | None = None,
 ) -> RacerCalibration:
     """Load RACER stores and fit one reusable calibration.
@@ -916,6 +1283,12 @@ def load_racer_calibration(
     Omitting ``open_reference_path`` enables a dark-variance-only fallback for
     FVB spectra. Image/2D calibration still requires an illuminated reference
     because RACER derives its spatial optical profile from that acquisition.
+    ``particle_event_paths`` names image-mode closed-shutter Zarr stacks, or
+    particle events saved from them, for FVB/RACER-1D: RACER then draws
+    particle charges from those events, as the published method does, and
+    not from the few events in the FVB closed-shutter stack. Image-mode dark
+    frames at any exposure can be pooled. The sources are ignored for
+    Image/RACER-2D, which measures its own events.
     ``calibration_options`` contains nondefault fit parameters grouped as
     ``image``, ``spectrum_dark``, and ``spectrum_reference``. They are forwarded
     to RACER's public calibrators without changing its correction algorithms.
@@ -932,6 +1305,7 @@ def load_racer_calibration(
             "closed-shutter and open-reference calibrations must be separate "
             "Zarr directories"
         )
+    particle_paths = _particle_event_paths(particle_event_paths)
 
     racer = _import_racer()
     options = normalize_calibration_options(calibration_options, racer=racer)
@@ -1028,38 +1402,73 @@ def load_racer_calibration(
     image_dark_master = None
     image_dark_variance = None
     image_support = None
+    used_particle_paths: tuple[Path, ...] = ()
+    particle_event_count = None
+    particle_charge_count = None
     if closed_mode == "fvb":
-        if applied_options:
-            dark_frames = _calibration_stack(closed)
-            reference_frames = (
-                dark_frames if reference is None else _calibration_stack(reference)
-            )
-            dark_calibration = racer.calibrate_spectrum_dark(
-                dark_frames,
-                exposure_ms=closed.exposure_ms,
-                saturation_adu=saturation_adu,
-                **applied_options.get("spectrum_dark", {}),
-            )
-            reference_calibration = racer.calibrate_spectrum_reference(
-                reference_frames,
-                dark_calibration,
-                saturation_adu=saturation_adu,
-                **applied_options.get("spectrum_reference", {}),
-            )
-            calibrator = racer.SpectrumCalibrator(
-                dark_calibration,
-                reference_calibration,
-                saturation_adu,
-                racer.HybridSpectrumConfig(),
-                closed.columns,
-            )
-        else:
-            calibrator = racer.SpectrumCalibrator.fit(
-                closed.table,
-                closed.table if reference is None else reference.table,
-                exposure_ms=closed.exposure_ms,
+        particle_events_supported = all(
+            hasattr(racer, name) for name in _PARTICLE_EVENT_API
+        )
+        particle_arguments = {}
+        if particle_paths:
+            if not particle_events_supported:
+                raise ImportError(
+                    "the installed racer-raman package cannot take particle "
+                    "events from image-mode dark frames; update racer-raman "
+                    "or clear Particle events"
+                )
+            particle_events, particle_warnings = _load_particle_events(
+                racer,
+                particle_paths,
+                columns=closed.columns,
+                closed_metadata=closed_metadata,
                 saturation_adu=saturation_adu,
             )
+            warnings += particle_warnings
+            particle_arguments["particle_events"] = particle_events
+            used_particle_paths = particle_paths
+            particle_event_count = int(particle_events.n_events)
+            particle_charge_count = int(
+                np.asarray(particle_events.column_charges_adu).size
+            )
+        with _without_charge_list_console_warning():
+            if applied_options:
+                dark_frames = _calibration_stack(closed)
+                reference_frames = (
+                    dark_frames
+                    if reference is None
+                    else _calibration_stack(reference)
+                )
+                dark_calibration = racer.calibrate_spectrum_dark(
+                    dark_frames,
+                    exposure_ms=closed.exposure_ms,
+                    saturation_adu=saturation_adu,
+                    **particle_arguments,
+                    **applied_options.get("spectrum_dark", {}),
+                )
+                reference_calibration = racer.calibrate_spectrum_reference(
+                    reference_frames,
+                    dark_calibration,
+                    saturation_adu=saturation_adu,
+                    **applied_options.get("spectrum_reference", {}),
+                )
+                calibrator = racer.SpectrumCalibrator(
+                    dark_calibration,
+                    reference_calibration,
+                    saturation_adu,
+                    racer.HybridSpectrumConfig(),
+                    closed.columns,
+                )
+            else:
+                calibrator = racer.SpectrumCalibrator.fit(
+                    closed.table,
+                    closed.table if reference is None else reference.table,
+                    exposure_ms=closed.exposure_ms,
+                    saturation_adu=saturation_adu,
+                    **particle_arguments,
+                )
+        if particle_events_supported and not particle_paths:
+            warnings += (_fvb_charge_list_warning(calibrator),)
         fvb_dark_sigma = _fvb_dark_sigma(
             calibrator, closed.detector_shape[-1]
         )
@@ -1120,4 +1529,7 @@ def load_racer_calibration(
         _image_dark_variance_adu2=image_dark_variance,
         _image_support_mask=image_support,
         calibration_options=applied_options,
+        particle_event_paths=used_particle_paths,
+        particle_event_count=particle_event_count,
+        particle_charge_count=particle_charge_count,
     )

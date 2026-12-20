@@ -7,8 +7,8 @@ from typing import Any
 
 import numpy as np
 from qtpy.QtWidgets import (
-    QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QVBoxLayout, QWidget,
+    QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from .cosmic_ray_removal import RacerCalibration, load_racer_calibration
@@ -37,9 +37,22 @@ _UNLOADED_TOOLTIP = (
     "leave the reference path empty to use closed-shutter variance only. That "
     "fallback does not model signal-dependent shot noise. RACER-2D (Image) "
     "requires an illuminated reference to calibrate its optical row profile. "
+    "For RACER-1D, Particle events optionally lists image-mode closed-shutter "
+    "stacks, or events saved from them, so particle charges come from many "
+    "events as in the published method; without it they come from the few "
+    "events in the FVB closed-shutter stack. "
     "The read mode is detected from the stores, and the calibration is "
     "session-only. Saved paths are restored without loading a calibration; "
     "click Load RACER calibration to load the selected files."
+)
+_PARTICLE_EVENTS_SEPARATOR = ";"
+_PARTICLE_EVENTS_TOOLTIP = (
+    "Optional, FVB / RACER-1D only. List image-mode closed-shutter Zarr "
+    "stacks, or .npz files of particle events saved from them, separated by "
+    "semicolons. RACER measures particle charges in these frames and pools "
+    "them, so stacks at any exposure can be combined; long exposures collect "
+    "the most events. Use frames from this camera at the same gain and "
+    "readout settings. Ignored for Image / RACER-2D."
 )
 
 
@@ -47,6 +60,34 @@ def _status(owner: Any, message: str) -> None:
     status = getattr(owner, "status", None)
     if status is not None and hasattr(status, "setText"):
         status.setText(message)
+
+
+def _particle_event_sources(text: str) -> tuple[str, ...]:
+    """Split the Particle events field into its distinct, ordered sources."""
+
+    sources: list[str] = []
+    for part in str(text).split(_PARTICLE_EVENTS_SEPARATOR):
+        source = part.strip()
+        if source and source not in sources:
+            sources.append(source)
+    return tuple(sources)
+
+
+def _particle_event_text(sources: Any) -> str:
+    """Show remembered particle-event sources in one editable field."""
+
+    if not sources:
+        return ""
+    return f"{_PARTICLE_EVENTS_SEPARATOR} ".join(str(source) for source in sources)
+
+
+def _particle_event_summary(calibration: Any) -> str | None:
+    """Say where the loaded RACER-1D particle charges came from, if listed."""
+
+    events = getattr(calibration, "particle_event_count", None)
+    if not events:
+        return None
+    return f"particle charges from {events} image-mode events"
 
 
 def _loaded_tooltip(calibration: RacerCalibration) -> str:
@@ -72,6 +113,24 @@ def _loaded_tooltip(calibration: RacerCalibration) -> str:
             "(2D spatial-profile calibration)"
         )
         details += f"{reference_purpose}: {reference_path}\n"
+    if calibration.read_mode == "fvb":
+        particle_summary = _particle_event_summary(calibration)
+        if particle_summary is None:
+            details += (
+                "Particle charges: from the events in the FVB closed-shutter "
+                "stack only.\n"
+            )
+        else:
+            charges = getattr(calibration, "particle_charge_count", None)
+            sources = "; ".join(
+                str(path)
+                for path in getattr(calibration, "particle_event_paths", ())
+            )
+            details += (
+                f"Particle charges: {charges} column charges from "
+                f"{calibration.particle_event_count} image-mode events in "
+                f"{sources}\n"
+            )
     details += "Used by compatible open and newly created plots in this session."
     options = getattr(calibration, "calibration_options", {})
     if options:
@@ -143,6 +202,46 @@ def add_racer_calibration_controls(owner: Any, layout: Any) -> None:
         path_row.addWidget(field, 1)
         path_row.addWidget(browse)
         paths_layout.addLayout(path_row)
+
+    particle_row = QHBoxLayout()
+    particle_label = QLabel("Particle events:")
+    owner.racer_particle_events_path = QLineEdit(
+        _particle_event_text(paths.get("particle_events"))
+    )
+    owner.racer_particle_events_path.setPlaceholderText(
+        "None (optional; image-mode dark stacks for FVB / 1D)"
+    )
+    owner.racer_particle_events_path.setClearButtonEnabled(True)
+    particle_label.setBuddy(owner.racer_particle_events_path)
+    owner.racer_particle_events_path.editingFinished.connect(
+        lambda: _remember_racer_paths(owner)
+    )
+    owner.add_particle_events_racer_btn = QToolButton()
+    owner.add_particle_events_racer_btn.setText("+")
+    owner.add_particle_events_racer_btn.setFixedWidth(30)
+    owner.add_particle_events_racer_btn.setPopupMode(QToolButton.InstantPopup)
+    owner.add_particle_events_racer_btn.setToolTip(
+        "Add an image-mode closed-shutter Zarr stack or a saved particle-"
+        "event file; load manually. Clear the field to remove them."
+    )
+    particle_menu = QMenu(owner.add_particle_events_racer_btn)
+    owner.add_particle_stack_racer_action = particle_menu.addAction(
+        "Add image-mode dark stack (Zarr)\N{HORIZONTAL ELLIPSIS}"
+    )
+    owner.add_particle_stack_racer_action.triggered.connect(
+        lambda _checked=False: _add_particle_event_source(owner, "stack")
+    )
+    owner.add_particle_file_racer_action = particle_menu.addAction(
+        "Add saved particle events (.npz)\N{HORIZONTAL ELLIPSIS}"
+    )
+    owner.add_particle_file_racer_action.triggered.connect(
+        lambda _checked=False: _add_particle_event_source(owner, "file")
+    )
+    owner.add_particle_events_racer_btn.setMenu(particle_menu)
+    particle_row.addWidget(particle_label)
+    particle_row.addWidget(owner.racer_particle_events_path, 1)
+    particle_row.addWidget(owner.add_particle_events_racer_btn)
+    paths_layout.addLayout(particle_row)
     layout.addWidget(owner.racer_calibration_path_controls)
     row = QHBoxLayout()
 
@@ -178,10 +277,15 @@ def add_racer_calibration_controls(owner: Any, layout: Any) -> None:
     _update_path_tooltips(owner)
 
 
-def _selected_racer_paths(owner: Any) -> dict[str, str | None]:
+def _selected_racer_paths(owner: Any) -> dict[str, Any]:
+    particle_field = getattr(owner, "racer_particle_events_path", None)
     return {
         "closed_shutter": owner.racer_closed_shutter_path.text().strip() or None,
         "open_reference": owner.racer_open_reference_path.text().strip() or None,
+        "particle_events": (
+            () if particle_field is None
+            else _particle_event_sources(particle_field.text())
+        ),
     }
 
 
@@ -190,6 +294,8 @@ def _unloaded_tooltip(owner: Any) -> str:
     details = (
         f"{_UNLOADED_TOOLTIP}\nClosed shutter: {paths['closed_shutter'] or 'None'}"
         f"\nOpen reference: {paths['open_reference'] or 'None'}"
+        "\nParticle events: "
+        f"{_particle_event_text(paths['particle_events']) or 'None'}"
     )
     if owner._racer_paths_error:
         details += f"\n{owner._racer_paths_error}"
@@ -206,6 +312,15 @@ def _update_path_tooltips(owner: Any) -> None:
         if owner._racer_paths_error:
             details += f"\n{owner._racer_paths_error}"
         field.setToolTip(details)
+    particle_field = getattr(owner, "racer_particle_events_path", None)
+    if particle_field is not None:
+        details = (
+            f"{particle_field.text().strip() or 'None'}\n"
+            f"{_PARTICLE_EVENTS_TOOLTIP}"
+        )
+        if owner._racer_paths_error:
+            details += f"\n{owner._racer_paths_error}"
+        particle_field.setToolTip(details)
     if owner.racer_calibration is None:
         _set_load_tooltip(owner, _unloaded_tooltip(owner))
 
@@ -213,8 +328,14 @@ def _update_path_tooltips(owner: Any) -> None:
 def _remember_racer_paths(owner: Any, *, report: bool = True) -> str | None:
     """Persist path text only; never inspect or load the selected Zarr stores."""
     paths = _selected_racer_paths(owner)
+    particle_events = (
+        {"particle_events": list(paths["particle_events"])}
+        if paths["particle_events"] else {}
+    )
     try:
-        save_calibration_paths(paths["closed_shutter"], paths["open_reference"])
+        save_calibration_paths(
+            paths["closed_shutter"], paths["open_reference"], **particle_events
+        )
     except (OSError, ValueError) as error:
         owner._racer_paths_error = (
             "RACER file paths are selected for this session but could not be "
@@ -248,6 +369,35 @@ def _browse_racer_path(owner: Any, kind: str) -> None:
         else owner.racer_open_reference_path
     )
     field.setText(selected)
+    _remember_racer_paths(owner)
+
+
+def _add_particle_event_source(owner: Any, kind: str) -> None:
+    """Add one remembered particle-event source without fitting anything."""
+    paths = _selected_racer_paths(owner)
+    sources = list(paths["particle_events"])
+    start = (
+        str(Path(sources[-1]).parent) if sources
+        else paths["closed_shutter"] or str(Path.cwd())
+    )
+    if kind == "stack":
+        selected = QFileDialog.getExistingDirectory(
+            owner,
+            "Add image-mode closed-shutter Zarr stack for particle events",
+            start,
+        )
+    else:
+        selected, _filter = QFileDialog.getOpenFileName(
+            owner,
+            "Add saved particle events",
+            start,
+            "Particle events (*.npz)",
+        )
+    if not selected:
+        return
+    if selected not in sources:
+        sources.append(selected)
+    owner.racer_particle_events_path.setText(_particle_event_text(sources))
     _remember_racer_paths(owner)
 
 
@@ -334,11 +484,26 @@ def load_racer_calibration_from_dialogs(owner: Any) -> RacerCalibration | None:
         owner.racer_open_reference_path.setText(open_reference or "")
     path_save_warning = _remember_racer_paths(owner, report=False)
     reference_path = Path(open_reference) if open_reference else None
+    if paths["particle_events"]:
+        # Finding events in image-mode stacks blocks for a while; say so first.
+        _status(
+            owner,
+            "Status: loading RACER calibration; for FVB, particle events are "
+            "read first (a few tens of seconds per image-mode dark stack)"
+            "\N{HORIZONTAL ELLIPSIS}",
+        )
+        status = getattr(owner, "status", None)
+        if hasattr(status, "repaint"):
+            status.repaint()
 
     previous = getattr(owner, "racer_calibration", None)
     try:
         options = getattr(owner, "racer_calibration_options", {})
         kwargs = {"calibration_options": options} if options else {}
+        if paths["particle_events"]:
+            kwargs["particle_event_paths"] = tuple(
+                Path(source) for source in paths["particle_events"]
+            )
         calibration = load_racer_calibration(
             Path(closed_shutter), reference_path, **kwargs
         )
@@ -433,6 +598,9 @@ def load_racer_calibration_from_dialogs(owner: Any) -> RacerCalibration | None:
         if calibration.open_reference_path is None
         else ""
     )
+    particle_summary = _particle_event_summary(calibration)
+    if particle_summary is not None:
+        variance_summary += f", {particle_summary}"
     _status(
         owner,
         "Status: RACER calibration loaded for this session "

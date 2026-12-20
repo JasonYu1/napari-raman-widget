@@ -7,7 +7,7 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from numbers import Integral, Real
 from pathlib import Path
 
@@ -23,6 +23,7 @@ __all__ = [
 
 _FILENAME = "racer-calibration-settings.json"
 _GROUPS = {"image", "spectrum_dark", "spectrum_reference"}
+_PARTICLE_EVENTS = "particle_events"
 
 
 def calibration_settings_path() -> Path:
@@ -105,35 +106,53 @@ def save_calibration_options(
     return _atomic_write(destination, copied)
 
 
-def _stored_paths(values: Mapping) -> dict[str, str | None]:
-    """Validate path strings without checking or opening either Zarr store."""
-    if not isinstance(values, Mapping) or set(values) != {
-        "closed_shutter", "open_reference"
-    }:
+def _stored_paths(values: Mapping) -> dict[str, str | list[str] | None]:
+    """Validate path strings without checking or opening any selected file.
+
+    ``particle_events`` is optional, so documents written before it existed
+    still load. It is returned only when it lists at least one source.
+    """
+    required = {"closed_shutter", "open_reference"}
+    if not isinstance(values, Mapping) or not (
+        required <= set(values) <= required | {_PARTICLE_EVENTS}
+    ):
         raise ValueError(
             "RACER calibration files must contain closed_shutter and open_reference"
         )
-    copied = {}
-    for name, value in values.items():
-        if value is None:
-            copied[name] = None
-            continue
+
+    def absolute(name: str, value: object) -> str:
         if (
             not isinstance(value, str) or not value.strip() or "\0" in value
             or not Path(value).is_absolute()
         ):
             raise ValueError(f"RACER {name} must be an absolute path")
-        copied[name] = value
+        return value
+
+    copied: dict[str, str | list[str] | None] = {}
+    for name in ("closed_shutter", "open_reference"):
+        value = values[name]
+        copied[name] = None if value is None else absolute(name, value)
+    sources = values.get(_PARTICLE_EVENTS)
+    if sources is not None:
+        if not isinstance(sources, list) or not sources:
+            raise ValueError(
+                f"RACER {_PARTICLE_EVENTS} must be a nonempty list of absolute paths"
+            )
+        listed = [absolute(_PARTICLE_EVENTS, value) for value in sources]
+        if len(set(listed)) != len(listed):
+            raise ValueError(f"RACER {_PARTICLE_EVENTS} must not repeat a path")
+        copied[_PARTICLE_EVENTS] = listed
     return copied
 
 
 def load_calibration_paths(
     path: str | Path | None = None,
-) -> dict[str, str | None]:
+) -> dict[str, str | list[str] | None]:
     """Read remembered paths only; never load or fit a calibration.
 
     A missing preference file returns an empty mapping. The selected stores may
-    be offline or moved; their existence is checked only on a manual load.
+    be offline or moved; their existence is checked only on a manual load. The
+    ``particle_events`` list is present only when sources were remembered.
     """
     destination = (
         calibration_paths_path() if path is None else Path(path).expanduser()
@@ -150,21 +169,37 @@ def save_calibration_paths(
     closed_shutter: str | Path | None,
     open_reference: str | Path | None,
     path: str | Path | None = None,
+    *,
+    particle_events: Sequence[str | Path] | None = None,
 ) -> Path:
-    """Remember the selected files atomically without reading their contents."""
-    values = {}
-    for name, value in (
-        ("closed_shutter", closed_shutter), ("open_reference", open_reference)
-    ):
-        if value is None:
-            values[name] = None
-            continue
+    """Remember the selected files atomically without reading their contents.
+
+    ``particle_events`` lists the image-mode dark stacks or saved event files
+    used for RACER-1D. Omitting it, or passing no sources, forgets them and
+    writes the same document as before the option existed.
+    """
+
+    def absolute(name: str, value: object) -> str:
         if (
             not isinstance(value, (str, Path)) or not str(value).strip()
             or "\0" in str(value)
         ):
             raise ValueError(f"RACER {name} must be a nonempty path")
-        values[name] = str(Path(value).expanduser().resolve())
+        return str(Path(value).expanduser().resolve())
+
+    values: dict[str, str | list[str] | None] = {}
+    for name, value in (
+        ("closed_shutter", closed_shutter), ("open_reference", open_reference)
+    ):
+        values[name] = None if value is None else absolute(name, value)
+    if particle_events is not None:
+        if isinstance(particle_events, (str, Path)) or not isinstance(
+            particle_events, Sequence
+        ):
+            raise ValueError(f"RACER {_PARTICLE_EVENTS} must be a list of paths")
+        sources = [absolute(_PARTICLE_EVENTS, value) for value in particle_events]
+        if sources:
+            values[_PARTICLE_EVENTS] = sources
     copied = _stored_paths(values)
     destination = (
         calibration_paths_path() if path is None else Path(path).expanduser()

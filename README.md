@@ -297,6 +297,56 @@ only when you explicitly load them.
 </details>
 
 <details>
+<summary>Particle events for RACER-1D</summary>
+
+RACER-1D has to know how much charge a particle leaves in a detector column. A
+closed-shutter FVB stack holds only a few such events, so the published
+calibration measures them in image-mode closed-shutter frames instead, where
+stacks recorded at any exposure can be pooled into one long list.
+
+The optional **Particle events** field names those sources, separated by
+semicolons, and is remembered like the other two paths. Its **+** button adds
+either kind:
+
+- **An image-mode closed-shutter Zarr stack**, as written by **Collect dark
+  noise** in **Image** mode. The charge a particle leaves does not depend on
+  the exposure, so long exposures are the efficient way to collect events.
+- **A saved particle-event file (`.npz`)**, which loads at once. Finding the
+  events takes a few tens of seconds per 1,000-frame stack on every load, so
+  save them when you pool several stacks:
+
+  ```python
+  import numpy as np
+  import racer_raman as racer
+  import zarr
+
+  stacks = [zarr.open_group(path, mode="r")["signal"] for path in stack_paths]
+  events = racer.project_image_events(*stacks)
+  np.savez(
+      "particle_events.npz",
+      column_charges_adu=events.column_charges_adu,
+      event_widths=events.event_widths,
+  )
+  ```
+
+Every listed source is pooled. Clear the field to go back to the events in the
+FVB closed-shutter stack; the status line then reports how few charges RACER-1D
+is drawing on, and large events are more often left partly uncorrected. How
+often events occur is measured in the FVB closed-shutter stack either way.
+
+Stacks written by the current widget are checked against the FVB
+closed-shutter stack and rejected when the camera, detector columns, binned
+rows, gain, or readout rate differ; the exposure may differ. Older stacks
+without a detector signature and saved event files cannot be checked, so they
+load with a warning: use only frames from this camera at the same gain and
+readout settings. The field applies to FVB only and is ignored when an Image
+calibration is loaded. It needs a `racer-raman` version that provides
+`project_image_events`; with an older one, a load that lists sources reports
+that RACER must be updated.
+
+</details>
+
+<details>
 <summary>Advanced calibration settings</summary>
 
 Use **Loading → Advanced calibration settings…** to change RACER's fit

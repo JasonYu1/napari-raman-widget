@@ -186,6 +186,17 @@ To prepare a RACER calibration:
         \ui{Load RACER calibration\ldots}; choose the closed-shutter Zarr first and
         the open-reference Zarr second.
 \end{enumerate}
+For FVB, the optional \ui{Particle events} field lists image-mode closed-shutter
+Zarr stacks, or \code{.npz} files of events saved from them, separated by
+semicolons; its \ui{+} button adds either kind. RACER-1D then measures particle
+charges in those frames, as the published calibration does, and pools stacks
+recorded at any exposure. Without them the charges come from the few events in the
+FVB closed-shutter stack, and the status line says so. Stacks written by this
+widget are checked against the FVB closed-shutter stack; older stacks and saved
+event files cannot be checked and load with a warning, so use only frames from the
+same camera at the same gain and readout settings. The field is ignored for Image
+calibrations.
+
 The two stores and the connected detector must match. A mismatch rejects the load
 instead of silently applying an unsuitable model. Generated stores mark
 \code{0.7 e-/ADU} and \code{65,535 ADU} as RACER default assumptions, not measured
